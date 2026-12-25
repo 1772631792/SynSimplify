@@ -167,8 +167,10 @@ U盘摆渡模式 —— 选U盘中转目录和本机目录，收进U盘 / 取回
 
 - 两个本地目录之间直接比对和复制，**不起网络服务、不占端口、不需要另一台电脑运行程序**；
 - 复用同一套增量计划：只传新增和变化的文件，支持「预览差异」、逐文件进度、失败重试；
+- **U盘里自动建与本机同名的子目录**：本机 `D:\A1` → `E:\SynSimplifyData\A1\...`，文件不会散在中转目录根下；目标电脑若本机文件夹改名，只要U盘里只有一个同名子目录就会自动认出，也可以在界面上手动改「U盘内同名文件夹」或用 `--usb-name` 指定；
 - 修改时间原样保留，U盘倒腾完再跟别的设备同步也能正确判断新旧；
-- 自动识别可移动盘；U盘相关设置存在 exe 旁边的 `.synsimplify.json`，换电脑自动沿用。
+- 自动识别可移动盘；U盘相关设置存在 exe 旁边的 `.synsimplify.json`，换电脑自动沿用；
+- 进度条、百分比、实时速度和逐文件明细始终可见；窗口自适应小屏，计划列表可滚轮。
 
 > 建议用 exFAT：FAT32 单文件上限 4GB，且时间戳精度只有 2 秒，会影响变更判断。
 > 拔盘前请等「同步完成」，中途留下的 `.syn_part` 临时文件下次会自动忽略。
@@ -187,6 +189,7 @@ python main.py --p2p                                     # 电脑互传模式：
 python main.py --p2p --sync 192.168.1.9:37121 --mode two  # 直连另一台电脑双向同步
 python main.py --usb-dir auto --usb-mode push             # U盘摆渡：本机 → U盘（auto 自动识别U盘）
 python main.py --usb-dir E:\SynSimplifyData --usb-mode pull  # U盘摆渡：U盘 → 本机
+python main.py --usb-dir auto --usb-mode push --usb-name A1  # 指定U盘内同名子目录
 python main.py --usb-dir auto --usb-mode two --dry-run    # 只预览U盘双向差异，不动文件
 python main.py --selftest                                # 自检：本地起两套服务互相同步，跑完退出
 ```

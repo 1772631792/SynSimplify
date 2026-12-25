@@ -46,7 +46,7 @@ from server import start_http
 from state import HostState
 from sync import PeerClient, SyncRunner
 from theme import apply_theme
-from ferry import default_usb_dir, run_usb_sync
+from ferry import default_usb_dir, run_usb_sync, usb_target_dir
 
 
 # ------------------------------------------------------------------ 无界面
@@ -123,7 +123,7 @@ def run_headless(state: HostState, port: int, args) -> int:
 
 # ------------------------------------------------------------------ U盘摆渡
 def run_usb_cli(local_root: Path, usb_root: str, mode: str, mirror_delete: bool,
-                include_hidden: bool, dry: bool = False) -> int:
+                include_hidden: bool, dry: bool = False, sub_name: str = "") -> int:
     def on_event(kind: str, payload: dict) -> None:
         if kind == "op_done":
             print(f"[+] {payload.get('op')}  {payload.get('p')}")
@@ -135,10 +135,12 @@ def run_usb_cli(local_root: Path, usb_root: str, mode: str, mirror_delete: bool,
     print(f"[+] {APP_NAME} v{APP_VER} · U盘摆渡模式")
     print(f"[+] 方向：{usb_mode_label(mode)}（{usb_mode_desc(mode)}）")
     print(f"[+] 本机：{local_root}")
-    print(f"[+] U盘：{usb_root}")
+    target = usb_target_dir(usb_root, local_root, sub_name)
+    print(f"[+] U盘：{target}")
     try:
         stats = run_usb_sync(local_root, usb_root, mode, mirror_delete,
-                             include_hidden, on_event=on_event, dry_run=dry)
+                             include_hidden, on_event=on_event, dry_run=dry,
+                             sub_name=sub_name)
     except Exception as exc:  # noqa: BLE001
         print(f"[x] 摆渡失败：{type(exc).__name__}: {exc}")
         return 1
@@ -419,6 +421,8 @@ def main() -> int:
                         help="U盘摆渡：中转目录（填 auto 自动识别U盘，不走网络）")
     parser.add_argument("--usb-mode", default=MODE_PUSH, choices=(MODE_PUSH, MODE_PULL, MODE_TWO),
                         help="U盘方向：push 收进U盘 / pull 取回本机 / two 双向合并")
+    parser.add_argument("--usb-name", default="",
+                        help="U盘内子目录名（默认与本机文件夹同名）")
     parser.add_argument("--dry-run", action="store_true", help="只预览差异，不改动文件")
     args = parser.parse_args()
 
@@ -441,7 +445,8 @@ def main() -> int:
         return run_usb_cli(root, usb_root, args.usb_mode,
                            bool(cfg.get("usb_mirror")) or args.mirror_delete,
                            args.hidden or bool(cfg.get("include_hidden")),
-                           dry=args.dry_run)
+                           dry=args.dry_run,
+                           sub_name=args.usb_name or str(cfg.get("usb_name") or ""))
 
     state = HostState(root, host_id=str(cfg.get("id") or "synsimplify"),
                       name=str(cfg.get("name") or socket.gethostname()))

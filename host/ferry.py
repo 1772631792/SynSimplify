@@ -103,12 +103,36 @@ def default_usb_dir() -> str:
     return ""
 
 
+def usb_target_dir(usb_root: str | Path, local_root: str | Path,
+                   sub_name: str = "") -> Path:
+    """算出U盘里与本机文件夹同名的子目录，避免文件散在 SynSimplifyData 根下。
+
+    - 指定了 sub_name 就直接用它（只取最后一级，防止越界）；
+    - 否则优先用本机文件夹名，例如本机 `D:\\A1` → `E:\\SynSimplifyData\\A1`；
+    - 目标电脑上本机文件夹可能改名，此时若U盘里只有一个子目录就自动认它。
+    """
+    base = Path(usb_root)
+    if sub_name:
+        clean = Path(str(sub_name).replace("\\", "/")).name
+        if clean and clean not in (".", ".."):
+            return base / clean
+    children = [p for p in base.iterdir() if p.is_dir()] if base.is_dir() else []
+    local_name = Path(local_root).name or "SynSimplify"
+    candidate = base / local_name
+    if candidate.is_dir() or not children:
+        return candidate
+    if len(children) == 1:
+        return children[0]
+    return candidate
+
+
 def run_usb_sync(local_root: str | Path, usb_root: str | Path, mode: str,
                  mirror_delete: bool = False, include_hidden: bool = False,
                  on_event=None, cancel: threading.Event | None = None,
-                 dry_run: bool = False) -> dict:
+                 dry_run: bool = False, sub_name: str = "") -> dict:
     """执行一次本机 ↔ U盘同步，事件格式与网络同步完全相同。"""
-    client = LocalFolderClient(usb_root)
+    target = usb_target_dir(usb_root, local_root, sub_name)
+    client = LocalFolderClient(target)
 
     def _emit(kind: str, payload: dict) -> None:
         if kind == "phase" and "手机文件列表" in str(payload.get("text", "")):
@@ -135,4 +159,4 @@ def run_usb_sync(local_root: str | Path, usb_root: str | Path, mode: str,
         client.close()
 
 
-__all__ = ["LocalFolderClient", "default_usb_dir", "run_usb_sync"]
+__all__ = ["LocalFolderClient", "default_usb_dir", "usb_target_dir", "run_usb_sync"]

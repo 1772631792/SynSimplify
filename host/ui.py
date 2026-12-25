@@ -55,7 +55,7 @@ from server import start_http
 from state import HostState
 from sync import PeerClient, SyncRunner
 from theme import P, apply_theme, fs, pick_font, toggle_theme
-from ferry import default_usb_dir, run_usb_sync
+from ferry import default_usb_dir, run_usb_sync, usb_target_dir
 
 MODE_COLORS = {
     MODE_PUSH: (P.ACCENT, P.ACCENT2),
@@ -73,7 +73,8 @@ _WIDGET_ATTRS = (
     "btn_usb_sync", "btn_usb_preview", "btn_theme", "btn_theme2", "addr_info",
     "plan_sync", "plan_usb", "log_text", "cb_delete", "cb_hidden", "cb_wifi",
     "cb_delete2", "cb_hidden2", "cb_wifi2", "cb_p2p", "cb_usb_mirror",
-    "cb_usb_hidden", "usb_dir_label", "usb_local_label", "conn_pills",
+    "cb_usb_hidden", "usb_dir_label", "usb_local_label", "usb_name_var",
+    "usb_name_entry", "usb_target_label", "conn_pills",
     "tab_buttons", "pages", "_tiles", "_usb_tiles", "side_status", "side_addr",
 )
 
@@ -95,10 +96,36 @@ def _mode_colors(mode: str) -> tuple[str, str]:
     return (P.ACCENT, P.ACCENT2)
 
 
+def _scrollable(parent, height: int = 0) -> tk.Frame:
+    """给页面套一层滚轮容器，小屏幕也能滚动看到进度条和按钮。"""
+    canvas = tk.Canvas(parent, bg=P.BG, highlightthickness=0, bd=0, height=height)
+    canvas.pack(fill="both", expand=True)
+    inner = tk.Frame(canvas, bg=P.BG)
+    win = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+    def _wheel(event) -> None:
+        canvas.yview_scroll(-1 if getattr(event, "delta", 0) > 0 else 1, "units")
+
+    def _fit(_event=None) -> None:
+        canvas.configure(scrollregion=canvas.bbox("all"))
+        canvas.itemconfigure(win, width=canvas.winfo_width())
+        canvas.bind("<MouseWheel>", _wheel)
+        for child in inner.winfo_children():
+            if isinstance(child, ttk.Treeview):
+                continue
+            for w in (child, *child.winfo_children()):
+                if not isinstance(w, ttk.Treeview):
+                    w.bind("<MouseWheel>", _wheel)
+
+    canvas.bind("<Configure>", _fit)
+    inner.bind("<Configure>", _fit)
+    return inner
+
+
 class PlanPanel:
     """可复用的「同步计划 + 进度 + 统计」面板，网络同步和U盘摆渡共用。"""
 
-    def __init__(self, parent, font: str, on_stop):
+    def __init__(self, parent, font: str, on_stop, tree_height: int = 220):
         self.font = font
         self.card = Card(parent)
         body = self.card.body
@@ -110,8 +137,9 @@ class PlanPanel:
         self.badge = Pill(head, "待同步", color=P.MINT, font_family=font, size=fs(8))
         self.badge.pack(side="left", padx=(10, 0))
 
-        tree_holder = tk.Frame(body, bg=P.CARD)
-        tree_holder.pack(fill="both", expand=True, pady=(10, 8))
+        tree_holder = tk.Frame(body, bg=P.CARD, height=tree_height)
+        tree_holder.pack(fill="x", pady=(10, 8))
+        tree_holder.pack_propagate(False)
         tree_holder.grid_rowconfigure(0, weight=1)
         tree_holder.grid_columnconfigure(0, weight=1)
 
@@ -132,7 +160,8 @@ class PlanPanel:
                   foreground=[("selected", P.TEXT)])
 
         self.tree = ttk.Treeview(tree_holder, columns=("dir", "file", "size", "state"),
-                                 show="headings", style="Sync.Treeview", selectmode="browse")
+                                 show="headings", style="Sync.Treeview", selectmode="browse",
+                                 height=max(5, tree_height // 29))
         for col, text, width, anchor, stretch in (
             ("dir", "方向", 66, "w", False),
             ("file", "文件", 140, "w", True),
@@ -151,9 +180,9 @@ class PlanPanel:
         self.tree.configure(yscrollcommand=scroll.set)
         self._configure_tags()
 
-        self.empty_hint = tk.Label(body, text="选择方向和文件夹后，点「立即同步」",
+        self.empty_hint = tk.Label(tree_holder, text="选择方向和文件夹后，点「立即同步」",
                                    bg=P.CARD, fg=P.MUTED, font=(font, fs(9)))
-        self.empty_hint.place(relx=0.5, rely=0.52, anchor="center")
+        self.empty_hint.place(relx=0.5, rely=0.5, anchor="center")
 
         line = tk.Frame(body, bg=P.CARD)
         line.pack(fill="x", pady=(2, 6))
@@ -164,14 +193,17 @@ class PlanPanel:
         self.bytes_label = tk.Label(line, text="", bg=P.CARD, fg=P.SUB,
                                     font=(font, fs(9)), anchor="e")
         self.bytes_label.grid(row=0, column=1, sticky="e", padx=(10, 8))
+        self.pct_label = tk.Label(line, text="0%", bg=P.CARD, fg=P.ACCENT,
+                                  font=(font, fs(9), "bold"), width=4, anchor="e")
+        self.pct_label.grid(row=0, column=2, sticky="e", padx=(0, 8))
         self.btn_stop = GhostButton(line, "停止", command=on_stop, width=58, height=26,
                                     bg=P.CARD, fg=P.ERR, font=(font, fs(8)), color=P.ERR,
                                     radius=8)
-        self.btn_stop.grid(row=0, column=2, sticky="e")
+        self.btn_stop.grid(row=0, column=3, sticky="e")
         self.btn_stop.grid_remove()
 
-        self.progress = ProgressBar(body, height=8, bg=P.CARD, colors=MODE_COLORS[MODE_PUSH])
-        self.progress.pack(fill="x")
+        self.progress = ProgressBar(body, height=12, bg=P.CARD, colors=MODE_COLORS[MODE_PUSH])
+        self.progress.pack(fill="x", pady=(0, 2))
 
         stats = tk.Frame(body, bg=P.CARD)
         stats.pack(fill="x", pady=(10, 0))
@@ -207,6 +239,7 @@ class PlanPanel:
         self.empty_hint.configure(bg=P.CARD, fg=P.MUTED)
         self.file_label.configure(bg=P.CARD, fg=P.SUB)
         self.bytes_label.configure(bg=P.CARD, fg=P.SUB)
+        self.pct_label.configure(bg=P.CARD, fg=P.ACCENT)
         self.badge.refresh()
         self.btn_stop.refresh()
         self.progress.refresh()
@@ -238,6 +271,7 @@ class HostApp:
         if self.usb_mode not in MODE_COLORS:
             self.usb_mode = MODE_PUSH
         self.usb_dir = str(cfg.get("usb_dir") or default_usb_dir() or "")
+        self.usb_name = str(cfg.get("usb_name") or "")
         self.state.p2p_mode = bool(cfg.get("p2p_mode"))
         self.selected_peer_id = str(cfg.get("peer_id") or "")
         self.peers: list[dict] = []
@@ -264,8 +298,12 @@ class HostApp:
         self.font = pick_font(tkfont)
         self.root.title(f"{APP_NAME} · 简同步")
         self.root.configure(bg=P.BG)
-        self.root.geometry("1280x860")
-        self.root.minsize(1060, 720)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        win_w = min(1280, max(1000, sw - 60))
+        win_h = min(860, max(620, sh - 90))
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.minsize(980, 600)
+        self._tree_h = 220 if sh >= 820 else 170
 
         icon = bundled_icon()
         if icon is not None:
@@ -530,9 +568,10 @@ class HostApp:
                     bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), color=P.STROKE,
                     radius=9).pack(side="left")
 
-        # 左列
-        left = tk.Frame(page, bg=P.BG)
-        left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        # 左列（小屏可滚轮，保证按钮不被裁掉）
+        left_wrap = tk.Frame(page, bg=P.BG)
+        left_wrap.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        left = _scrollable(left_wrap)
         left.grid_columnconfigure(0, weight=1)
 
         folder = Card(left, radius=12, pad=12)
@@ -624,24 +663,24 @@ class HostApp:
                                     font=(self.font, fs(8)), anchor="w")
         self.remote_hint.pack(fill="x")
 
-        self.plan_sync = PlanPanel(right, self.font, self.stop_sync)
-        self.plan_sync.card.grid(row=1, column=0, sticky="nsew")
+        self.plan_sync = PlanPanel(right, self.font, self.stop_sync, tree_height=self._tree_h)
+        self.plan_sync.card.grid(row=1, column=0, sticky="new")
         self._refresh_dir_label()
 
     # ------------------------------------------------------------ U盘页
     def _build_usb_tab(self, page: tk.Frame) -> None:
-        page.grid_columnconfigure(0, weight=1)
-        page.grid_columnconfigure(1, weight=1)
-        page.grid_rowconfigure(2, weight=1)
+        host = _scrollable(page)
+        host.grid_columnconfigure(0, weight=1)
+        host.grid_columnconfigure(1, weight=1)
+        page = host
 
-        top = Card(page, radius=12, pad=16)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        top = Card(page, radius=12, pad=12)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         top.section("U盘摆渡模式 · 不联网也能同步", font=(self.font, fs(12), "bold"))
         tk.Label(
             top.body,
-            text="把 SynSimplify.exe 放进高速U盘，在两台电脑上分别打开：先把一台电脑的文件「收进U盘」，"
-                 "拔插到另一台电脑再「取回本机」。走本机增量比对，只传变化的文件，修改时间原样保留。",
-            bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), justify="left", wraplength=780,
+            text="把 exe 放进高速U盘：源电脑「收进U盘」→ 目标电脑「取回本机」，U盘内自动建同名文件夹，增量比对、保留修改时间。",
+            bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), justify="left", wraplength=960,
             anchor="w").pack(anchor="w")
 
         # 左：U盘目录 + 本机目录
@@ -649,8 +688,8 @@ class HostApp:
         left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
         left.grid_columnconfigure(0, weight=1)
 
-        ucard = Card(left, radius=12, pad=16)
-        ucard.pack(fill="x", pady=(0, 10))
+        ucard = Card(left, radius=12, pad=12)
+        ucard.pack(fill="x", pady=(0, 8))
         ucard.section("① U盘中转目录", font=(self.font, fs(11), "bold"))
         drives = removable_drives()
         if drives:
@@ -669,6 +708,23 @@ class HostApp:
                                       font=(self.font, fs(10)), wraplength=380, justify="left",
                                       anchor="w")
         self.usb_dir_label.pack(anchor="w", pady=(2, 3))
+
+        nrow = tk.Frame(ucard.body, bg=P.CARD)
+        nrow.pack(fill="x", pady=(4, 2))
+        tk.Label(nrow, text="U盘内同名文件夹", bg=P.CARD, fg=P.SUB,
+                 font=(self.font, fs(9))).pack(side="left", padx=(0, 8))
+        self.usb_name_var = tk.StringVar(value=self.usb_name)
+        self.usb_name_entry = tk.Entry(
+            nrow, textvariable=self.usb_name_var, width=16, bg=P.CARD2, fg=P.TEXT,
+            relief="flat", highlightbackground=P.STROKE, highlightthickness=1,
+            font=(self.font, fs(9)))
+        self.usb_name_entry.pack(side="left")
+        self.usb_name_entry.bind("<Return>", lambda e: self.set_usb_name(self.usb_name_var.get()))
+        self.usb_name_entry.bind("<FocusOut>", lambda e: self.set_usb_name(self.usb_name_var.get()))
+        self.usb_target_label = tk.Label(ucard.body, text="", bg=P.CARD, fg=P.ACCENT,
+                                         font=(self.font, fs(8)), anchor="w",
+                                         wraplength=380, justify="left")
+        self.usb_target_label.pack(anchor="w", pady=(3, 0))
         tk.Label(ucard.body, text="U盘设置保存在 exe 旁边，换电脑自动沿用",
                  bg=P.CARD, fg=P.MUTED, font=(self.font, fs(8)), anchor="w").pack(anchor="w", pady=(0, 10))
         ubrow = tk.Frame(ucard.body, bg=P.CARD)
@@ -682,7 +738,7 @@ class HostApp:
                     bg=P.CARD, fg=P.ACCENT, font=(self.font, fs(9)), color=P.STROKE,
                     radius=9).pack(side="left", padx=(8, 0))
 
-        lcard = Card(left, radius=12, pad=16)
+        lcard = Card(left, radius=12, pad=12)
         lcard.pack(fill="x")
         lcard.section("② 这台电脑的文件夹", font=(self.font, fs(11), "bold"))
         self.usb_local_label = tk.Label(lcard.body, text="", bg=P.CARD, fg=P.TEXT,
@@ -702,7 +758,7 @@ class HostApp:
         # 右：方向 + 按钮
         right = tk.Frame(page, bg=P.BG)
         right.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
-        dcard = Card(right, radius=12, pad=16)
+        dcard = Card(right, radius=12, pad=12)
         dcard.pack(fill="x")
         dcard.section("③ 摆渡方向", font=(self.font, fs(11), "bold"))
         dholder = tk.Frame(dcard.body, bg=P.CARD)
@@ -739,8 +795,9 @@ class HostApp:
         self.btn_usb_sync.pack(side="left", fill="x", expand=True, padx=(10, 0))
         self._refresh_usb_labels()
 
-        self.plan_usb = PlanPanel(page, self.font, self.stop_sync)
-        self.plan_usb.card.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
+        self.plan_usb = PlanPanel(page, self.font, self.stop_sync,
+                                  tree_height=min(self._tree_h, 160))
+        self.plan_usb.card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
 
     # ------------------------------------------------------------ 设置页 / 日志页
     def _build_settings_tab(self, page: tk.Frame) -> None:
@@ -876,7 +933,26 @@ class HostApp:
         self.usb_dir_label.configure(text=short_path(self.usb_dir, 52) if self.usb_dir
                                      else "还没选U盘目录")
         self.usb_local_label.configure(text=short_path(str(self.state.get_root()), 52))
+        if hasattr(self, "usb_name_var"):
+            self.usb_name_var.set(self.usb_name)
+        if self.usb_dir:
+            target = usb_target_dir(self.usb_dir, self.state.get_root(), self.usb_name)
+            self.usb_target_label.configure(text=f"实际同步到：{target}")
+        else:
+            self.usb_target_label.configure(text="")
         self._paint_usb_mode()
+
+    def set_usb_name(self, value: str) -> None:
+        clean = Path(str(value or "").replace("\\", "/")).name
+        if clean in (".", ".."):
+            clean = ""
+        if clean == self.usb_name:
+            return
+        self.usb_name = clean
+        self._refresh_usb_labels()
+        update_config(usb_name=clean)
+        if clean:
+            self.set_footer(f"U盘内文件夹名：{clean}")
 
     def _paint_usb_mode(self) -> None:
         for key, tile in self._usb_tiles.items():
@@ -906,6 +982,8 @@ class HostApp:
                                 else "自定义文件夹 · 可随时切换")
         if hasattr(self, "usb_local_label"):
             self.usb_local_label.configure(text=short_path(path, 52))
+        if hasattr(self, "usb_target_label"):
+            self._refresh_usb_labels()
 
     def pick_folder(self) -> None:
         chosen = filedialog.askdirectory(initialdir=str(self.state.get_root()),
@@ -1255,7 +1333,8 @@ class HostApp:
                              mirror_delete=self.cb_usb_mirror.value,
                              include_hidden=self.cb_usb_hidden.value,
                              on_event=lambda kind, payload: self.state.events.put((kind, payload)),
-                             cancel=self.state.cancel, dry_run=dry)
+                             cancel=self.state.cancel, dry_run=dry,
+                             sub_name=self.usb_name)
             except Exception as exc:  # noqa: BLE001
                 self.state.events.put(("fatal", {"text": f"{type(exc).__name__}: {exc}"}))
 
@@ -1510,7 +1589,10 @@ class HostApp:
         done = self.done_bytes + (self.cur_done if self.cur_total else 0)
         total = self.total_bytes
         ratio = (done / total) if total else (0.0 if self.running else 1.0)
-        panel.progress.set_value(max(0.0, min(1.0, ratio)))
+        ratio = max(0.0, min(1.0, ratio))
+        panel.progress.set_value(ratio)
+        panel.pct_label.configure(text=f"{int(ratio * 100)}%",
+                                  fg=P.MUTED if (not self.running and not total) else P.ACCENT)
         spent = max(0.001, time.perf_counter() - self._started_at) if self.running else 0.0
         speed = (done / 1024 / 1024) / spent if spent else 0.0
         bits = []

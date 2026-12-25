@@ -439,12 +439,13 @@ class ProgressBar(tk.Canvas):
         self.delete("all")
         bg = self._parent.cget("bg") or P.BG
         r = self._ch // 2
-        _round_rect(self, 0, 0, self._cw - 1, self._ch - 1, r, fill=P.CARD2)
+        _round_rect(self, 0, 0, self._cw - 1, self._ch - 1, r,
+                    fill=P.CARD2, outline=P.STROKE, tags="track")
         if self._value <= 0:
             return
         fill_w = max(self._ch, int((self._cw - 1) * self._value))
         c1, c2 = self._colors
-        gradient_round(self, fill_w, self._ch, r, c1, c2, P.CARD2, tags="bar")
+        gradient_round(self, fill_w, self._ch - 1, r, c1, c2, P.CARD2, tags="bar")
 
 
 # ------------------------------------------------------------------ 头像

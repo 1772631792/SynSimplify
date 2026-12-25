@@ -51,6 +51,7 @@ def _default_config() -> dict:
         "p2p_mode": False,           # 电脑互传：只连另一台电脑
         "theme": "light",            # light / dark
         "usb_dir": "",               # U盘摆渡的中转目录
+        "usb_name": "",              # U盘内同名子目录（空=跟随本机文件夹名）
         "usb_mode": MODE_PUSH,       # push 收进U盘 / pull 取回本机 / two 双向合并
         "usb_mirror": False,         # 摆渡时删除目标多余文件
     }
@@ -105,7 +106,7 @@ def removable_drives() -> list[str]:
     return found
 
 
-PORTABLE_KEYS = ("usb_dir", "usb_mode", "usb_mirror", "theme")
+PORTABLE_KEYS = ("usb_dir", "usb_name", "usb_mode", "usb_mirror", "theme")
 
 
 def portable_config_path() -> Path:
