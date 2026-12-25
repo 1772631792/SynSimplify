@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures as cf
 import errno
 import http.client
 import json
@@ -65,6 +66,16 @@ def abs_path(root: Path, rel: str) -> Path:
     if resolved != resolved_root and resolved_root not in resolved.parents:
         raise ValueError("路径越界")
     return target
+
+
+def safe_join(root: Path, rel: str) -> Path:
+    """本机可信目录用的快速拼接：safe_rel 已挡住 .. 和绝对路径，不再逐个 resolve。
+
+    Windows 上 Path.resolve() 会走 GetFinalPathName，深路径每个文件要花好几毫秒，
+    几千个小文件时开销很明显；扫描阶段已经跳过符号链接/联接目录，这里无需重复检查。
+    """
+    rel = safe_rel(rel)
+    return root / rel if rel else root
 
 
 # ----------------------------------------------------------------- 扫描
@@ -132,6 +143,15 @@ def index_of(items) -> dict:
     return {it[0]: it for it in items}
 
 
+def _is_same(it, other) -> bool:
+    """大小相同且修改时间一致才算相同；同名同大小但时间不同按改动处理，保证内容一致。"""
+    if other[3] or it[3]:
+        return False
+    if other[1] != it[1]:
+        return False
+    return abs(it[2] - other[2]) <= 2000
+
+
 # ----------------------------------------------------------------- 计划
 def make_plan(local_items, remote_items, mode: str, mirror_delete: bool = False,
               prefer: str = "pc") -> list[dict]:
@@ -162,7 +182,7 @@ def make_plan(local_items, remote_items, mode: str, mirror_delete: bool = False,
             if other[3]:
                 ops.append({"op": "skip", "p": p, "s": it[1], "t": it[2], "why": "类型冲突"})
                 continue
-            if other[1] == it[1]:
+            if _is_same(it, other):
                 ops.append({"op": "same", "p": p, "s": it[1], "t": it[2], "why": "相同"})
                 continue
             if mode == MODE_TWO:
@@ -193,7 +213,7 @@ def make_plan(local_items, remote_items, mode: str, mirror_delete: bool = False,
                 ops.append({"op": "push", "p": p, "s": it[1], "t": it[2], "why": "新增"})
             elif other[3]:
                 ops.append({"op": "skip", "p": p, "s": it[1], "t": it[2], "why": "类型冲突"})
-            elif other[1] == it[1]:
+            elif _is_same(it, other):
                 ops.append({"op": "same", "p": p, "s": it[1], "t": it[2], "why": "相同"})
             else:
                 dt = it[2] - other[2]
@@ -214,20 +234,23 @@ def make_plan(local_items, remote_items, mode: str, mirror_delete: bool = False,
     if mirror_delete and mode != MODE_TWO:
         if mode == MODE_PUSH:
             for p, it in R.items():
-                if it[3]:
-                    continue
                 if p not in L:
                     ops.append({"op": "del_remote", "p": p, "s": it[1], "t": it[2], "why": "多余"})
         else:
             for p, it in L.items():
-                if it[3]:
-                    continue
                 if p not in R:
                     ops.append({"op": "del_local", "p": p, "s": it[1], "t": it[2], "why": "多余"})
 
     order = {"mkdir_remote": 0, "mkdir_local": 0, "push": 1, "pull": 1,
              "del_remote": 2, "del_local": 2, "skip": 3, "same": 3}
-    ops.sort(key=lambda o: (order.get(o["op"], 1), o["p"]))
+
+    def _sort_key(o: dict):
+        rank = order.get(o["op"], 1)
+        if rank == 2:   # 删除从最深的路径开始，先删文件再删空目录
+            return (rank, -o["p"].count("/"), o["p"])
+        return (rank, 0, o["p"])
+
+    ops.sort(key=_sort_key)
     return ops
 
 
@@ -407,12 +430,17 @@ def _rm_rf(path: Path) -> None:
 
 
 class SyncRunner:
-    """一次同步任务。on_event(kind, payload) 会被同步线程直接调用。"""
+    """一次同步任务。on_event(kind, payload) 会被同步线程直接调用。
+
+    workers > 1 时只并行文件复制（U盘摆渡用本地客户端时开启）；目录创建在前、
+    删除在后仍按顺序执行；网络同步默认 workers=1，维持单连接语义。
+    """
 
     def __init__(self, client: PeerClient, local_root: Path, remote_root: str,
                  mode: str, mirror_delete: bool, include_hidden: bool,
                  on_event=None, cancel: threading.Event | None = None,
-                 dry_run: bool = False, max_entries: int = MAX_SCAN):
+                 dry_run: bool = False, max_entries: int = MAX_SCAN,
+                 workers: int = 1, fast_local: bool = False):
         self.client = client
         self.local_root = Path(local_root)
         self.remote_root = remote_root
@@ -423,6 +451,10 @@ class SyncRunner:
         self.cancel = cancel or threading.Event()
         self.dry_run = dry_run
         self.max_entries = max_entries
+        self.workers = max(1, int(workers))
+        self.fast_local = bool(fast_local)
+        self._stats_lock = threading.Lock()
+        self._abort = False
         self.stats = {
             "up_files": 0, "up_bytes": 0,
             "down_files": 0, "down_bytes": 0,
@@ -436,17 +468,61 @@ class SyncRunner:
         except Exception:
             pass
 
+    def _bump(self, **deltas) -> None:
+        with self._stats_lock:
+            for key, value in deltas.items():
+                self.stats[key] = self.stats.get(key, 0) + value
+
+    def _resolve_local(self, rel: str) -> Path:
+        if self.fast_local:
+            return safe_join(self.local_root, rel)
+        return abs_path(self.local_root, rel)
+
+    def _exec_op(self, kind: str, op: dict) -> None:
+        if kind == "mkdir_remote":
+            self.client.mkdir(op["p"])
+        elif kind == "mkdir_local":
+            self._resolve_local(op["p"]).mkdir(parents=True, exist_ok=True)
+        elif kind == "push":
+            src = self._resolve_local(op["p"])
+            self.client.upload(
+                op["p"], src, op["t"],
+                on_progress=lambda done, total, _t, rel=op["p"]:
+                    self._emit("op_progress", {"op": "push", "p": rel, "done": done, "total": total}),
+            )
+            self._bump(up_files=1, up_bytes=op.get("s", 0))
+        elif kind == "pull":
+            dest = self._resolve_local(op["p"])
+            self.client.download(
+                op["p"], dest,
+                on_progress=lambda done, total, _t, rel=op["p"]:
+                    self._emit("op_progress", {"op": "pull", "p": rel, "done": done, "total": total}),
+            )
+            self._bump(down_files=1, down_bytes=op.get("s", 0))
+        elif kind == "del_remote":
+            self.client.delete(op["p"])
+        elif kind == "del_local":
+            _rm_rf(self._resolve_local(op["p"]))
+
+    @staticmethod
+    def _done_payload(kind: str, op: dict, t0: float) -> dict:
+        return {
+            "op": kind, "p": op["p"], "why": op.get("why", ""),
+            "ms": (time.perf_counter() - t0) * 1000.0, "bytes": op.get("s", 0),
+        }
+
     def run(self) -> dict:
         started = time.perf_counter()
-        self._emit("phase", {"text": "读取手机文件列表…"})
+        self._emit("phase", {"text": "读取对端文件夹信息…"})
         info = self.client.info()
         self._emit("peer", {"root": info.get("root", ""), "name": info.get("name", "")})
 
+        self._emit("phase", {"text": "扫描本机文件夹…"})
         local_scan = scan_tree(self.local_root, self.include_hidden, self.max_entries)
         if local_scan.get("missing"):
             self.local_root.mkdir(parents=True, exist_ok=True)
             local_scan = {"items": [], "truncated": False}
-        self._emit("phase", {"text": "扫描本机文件夹…"})
+        self._emit("phase", {"text": "扫描对端文件夹…"})
         remote_scan = self.client.scan(self.include_hidden)
         if remote_scan.get("truncated") or local_scan.get("truncated"):
             self._emit("warn", {"text": f"文件太多，本次只同步前 {self.max_entries} 条"})
@@ -454,7 +530,8 @@ class SyncRunner:
         plan = make_plan(local_scan["items"], remote_scan["items"], self.mode,
                          self.mirror_delete and self.mode != MODE_TWO)
         todo = [op for op in plan if op["op"] not in ("same",)]
-        self.stats["total"] = len([op for op in plan if op["op"] in ("push", "pull")])
+        file_ops = [op for op in plan if op["op"] in ("push", "pull")]
+        self.stats["total"] = len(file_ops)
         self.stats["same"] = len([op for op in plan if op["op"] == "same"])
         self._emit("plan", {"ops": plan, "stats": dict(self.stats)})
         self._emit("phase", {"text": f"共 {len(todo)} 项操作"})
@@ -464,6 +541,26 @@ class SyncRunner:
             self._emit("finish", {"stats": dict(self.stats), "dry": True})
             return self.stats
 
+        workers = self.workers
+        if workers > 1:
+            if len(file_ops) < 8:
+                workers = 1
+            else:
+                avg = sum(o.get("s", 0) for o in file_ops) / len(file_ops)
+                if avg > 4 * 1024 * 1024:
+                    workers = min(workers, 2)   # 大文件少量并发，避免U盘随机写变慢
+        if workers > 1 and file_ops:
+            self._run_parallel(plan, workers)
+        else:
+            self._run_sequential(plan)
+
+        self.stats["elapsed"] = time.perf_counter() - started
+        moved = self.stats["up_bytes"] + self.stats["down_bytes"]
+        self.stats["speed"] = (moved / 1024 / 1024) / self.stats["elapsed"] if self.stats["elapsed"] else 0
+        self._emit("finish", {"stats": dict(self.stats), "dry": False})
+        return self.stats
+
+    def _run_sequential(self, plan: list[dict]) -> None:
         failures_in_row = 0
         for op in plan:
             if self.cancel.is_set():
@@ -472,59 +569,96 @@ class SyncRunner:
             kind = op["op"]
             if kind in ("same", "skip"):
                 if kind == "skip":
-                    self.stats["skip"] += 1
+                    self._bump(skip=1)
                     self._emit("op_done", {"op": kind, "p": op["p"], "why": op.get("why", "")})
                 continue
 
             self._emit("op_start", op)
             t0 = time.perf_counter()
             try:
-                if kind == "mkdir_remote":
-                    self.client.mkdir(op["p"])
-                elif kind == "mkdir_local":
-                    (abs_path(self.local_root, op["p"])).mkdir(parents=True, exist_ok=True)
-                elif kind == "push":
-                    src = abs_path(self.local_root, op["p"])
-                    self.client.upload(
-                        op["p"], src, op["t"],
-                        on_progress=lambda done, total, _t, rel=op["p"]:
-                            self._emit("op_progress", {"op": "push", "p": rel, "done": done, "total": total}),
-                    )
-                    self.stats["up_files"] += 1
-                    self.stats["up_bytes"] += op.get("s", 0)
-                elif kind == "pull":
-                    dest = abs_path(self.local_root, op["p"])
-                    self.client.download(
-                        op["p"], dest,
-                        on_progress=lambda done, total, _t, rel=op["p"]:
-                            self._emit("op_progress", {"op": "pull", "p": rel, "done": done, "total": total}),
-                    )
-                    self.stats["down_files"] += 1
-                    self.stats["down_bytes"] += op.get("s", 0)
-                elif kind == "del_remote":
-                    self.client.delete(op["p"])
-                elif kind == "del_local":
-                    _rm_rf(abs_path(self.local_root, op["p"]))
+                self._exec_op(kind, op)
                 failures_in_row = 0
-                self._emit("op_done", {
-                    "op": kind, "p": op["p"], "why": op.get("why", ""),
-                    "ms": (time.perf_counter() - t0) * 1000.0, "bytes": op.get("s", 0),
-                })
+                self._emit("op_done", self._done_payload(kind, op, t0))
             except Exception as exc:  # noqa: BLE001
-                self.stats["fail"] += 1
+                self._bump(fail=1)
                 failures_in_row += 1
-                self._emit("op_fail", {"op": kind, "p": op["p"], "error": f"{type(exc).__name__}: {exc}"})
+                self._emit("op_fail", {"op": kind, "p": op["p"],
+                                       "error": f"{type(exc).__name__}: {exc}"})
                 if failures_in_row >= 4 and isinstance(exc, (OSError, http.client.HTTPException)):
                     self._emit("phase", {"text": "网络中断，同步提前结束"})
                     break
                 if failures_in_row >= 12:
                     break
 
-        self.stats["elapsed"] = time.perf_counter() - started
-        moved = self.stats["up_bytes"] + self.stats["down_bytes"]
-        self.stats["speed"] = (moved / 1024 / 1024) / self.stats["elapsed"] if self.stats["elapsed"] else 0
-        self._emit("finish", {"stats": dict(self.stats), "dry": False})
-        return self.stats
+    def _run_parallel(self, plan: list[dict], workers: int) -> None:
+        def handle_small(op: dict) -> None:
+            kind = op["op"]
+            if kind == "same":
+                return
+            if kind == "skip":
+                self._bump(skip=1)
+                self._emit("op_done", {"op": kind, "p": op["p"], "why": op.get("why", "")})
+                return
+            self._emit("op_start", op)
+            t0 = time.perf_counter()
+            try:
+                self._exec_op(kind, op)
+                self._emit("op_done", self._done_payload(kind, op, t0))
+            except Exception as exc:  # noqa: BLE001
+                self._bump(fail=1)
+                self._emit("op_fail", {"op": kind, "p": op["p"],
+                                       "error": f"{type(exc).__name__}: {exc}"})
+
+        # 1) 目录创建 / 跳过（先建好目录，文件并行时父目录一定存在）
+        for op in plan:
+            if op["op"] in ("mkdir_remote", "mkdir_local", "skip", "same"):
+                if op["op"] == "skip" or op["op"] == "same":
+                    if op["op"] == "skip":
+                        self._bump(skip=1)
+                        self._emit("op_done", {"op": "skip", "p": op["p"], "why": op.get("why", "")})
+                    continue
+                if self.cancel.is_set():
+                    continue
+                handle_small(op)
+
+        # 2) 文件并行传输
+        file_ops = [op for op in plan if op["op"] in ("push", "pull")]
+        self._abort = False
+        fail_count = 0
+
+        def work(op: dict) -> None:
+            nonlocal fail_count
+            if self.cancel.is_set() or self._abort:
+                return
+            self._emit("op_start", op)
+            t0 = time.perf_counter()
+            try:
+                self._exec_op(op["op"], op)
+                self._emit("op_done", self._done_payload(op["op"], op, t0))
+            except Exception as exc:  # noqa: BLE001
+                self._bump(fail=1)
+                fail_count += 1
+                self._emit("op_fail", {"op": op["op"], "p": op["p"],
+                                       "error": f"{type(exc).__name__}: {exc}"})
+                if fail_count >= 12:
+                    self._abort = True
+
+        with cf.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sync") as pool:
+            futures = [pool.submit(work, op) for op in file_ops]
+            for future in cf.as_completed(futures):
+                try:
+                    future.result()
+                except Exception:  # noqa: BLE001
+                    pass
+        if self._abort:
+            self._emit("phase", {"text": "失败过多，已提前结束"})
+
+        # 3) 删除（最后执行，避免误删还在传输的目标）
+        for op in plan:
+            if op["op"] in ("del_remote", "del_local"):
+                if self.cancel.is_set() or self._abort:
+                    break
+                handle_small(op)
 
 
 # ----------------------------------------------------------------- 本机服务辅助

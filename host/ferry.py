@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 
 from config import app_dir, removable_drives
-from sync import CHUNK, SyncRunner, abs_path, remove_quietly, scan_tree
+from sync import CHUNK, SyncRunner, remove_quietly, safe_join, scan_tree
 
 
 def _lp(path: Path) -> Path:
@@ -55,7 +55,11 @@ def _copy_file(src: Path, dest: Path, on_progress=None) -> tuple[int, int]:
     st = src_lp.stat()
     mtime_ms = int(st.st_mtime * 1000)
     size = st.st_size
-    dest_lp.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dest_lp.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        if not dest_lp.parent.is_dir():
+            raise
     tmp = dest_lp.with_name(f".syn_{uuid.uuid4().hex[:8]}.syn_part")
     last: Exception | None = None
     for attempt in range(3):
@@ -111,19 +115,19 @@ class LocalFolderClient:
         return scan_tree(self.root, include_hidden=include_hidden)
 
     def mkdir(self, rel: str) -> None:
-        _lp(abs_path(self.root, rel)).mkdir(parents=True, exist_ok=True)
+        _lp(safe_join(self.root, rel)).mkdir(parents=True, exist_ok=True)
 
     def delete(self, rel: str) -> None:
-        remove_quietly(abs_path(self.root, rel))
+        remove_quietly(safe_join(self.root, rel))
 
     def download(self, rel: str, dest: Path, on_progress=None) -> tuple[int, int]:
-        src = abs_path(self.root, rel)
+        src = safe_join(self.root, rel)
         if not _lp(src).is_file():
             raise FileNotFoundError(rel)
         return _copy_file(src, Path(dest), on_progress)
 
     def upload(self, rel: str, src: Path, mtime_ms: int, on_progress=None) -> int:
-        dest = abs_path(self.root, rel)
+        dest = safe_join(self.root, rel)
         sent, _ = _copy_file(Path(src), dest, on_progress)
         _set_mtime(dest, mtime_ms)
         return sent
@@ -147,7 +151,8 @@ def usb_target_dir(usb_root: str | Path, local_root: str | Path,
 
     - 指定了 sub_name 就直接用它（只取最后一级，防止越界）；
     - 否则优先用本机文件夹名，例如本机 `D:\\A1` → `E:\\SynSimplifyData\\A1`；
-    - 目标电脑上本机文件夹可能改名，此时若U盘里只有一个子目录就自动认它。
+    - 目标电脑上本机文件夹可能改名：若U盘里已有子目录就自动选最近有变动的那个，
+      不会默默新建空目录导致「取回」取不到东西。
     """
     base = Path(usb_root)
     if sub_name:
@@ -161,20 +166,34 @@ def usb_target_dir(usb_root: str | Path, local_root: str | Path,
         return candidate
     if len(children) == 1:
         return children[0]
-    return candidate
+
+    def _score(p: Path) -> tuple[float, int]:
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        try:
+            count = sum(1 for _ in p.iterdir())
+        except OSError:
+            count = 0
+        return (mtime, count)
+
+    return max(children, key=_score)
 
 
 def run_usb_sync(local_root: str | Path, usb_root: str | Path, mode: str,
                  mirror_delete: bool = False, include_hidden: bool = False,
                  on_event=None, cancel: threading.Event | None = None,
-                 dry_run: bool = False, sub_name: str = "") -> dict:
+                 dry_run: bool = False, sub_name: str = "", workers: int = 6) -> dict:
     """执行一次本机 ↔ U盘同步，事件格式与网络同步完全相同。"""
     target = usb_target_dir(usb_root, local_root, sub_name)
     client = LocalFolderClient(target)
 
     def _emit(kind: str, payload: dict) -> None:
-        if kind == "phase" and "手机文件列表" in str(payload.get("text", "")):
-            payload = {**payload, "text": "读取U盘文件列表…"}
+        if kind == "phase":
+            text = str(payload.get("text", ""))
+            if "对端文件夹" in text:
+                payload = {**payload, "text": text.replace("对端文件夹", "U盘文件夹")}
         elif kind == "plan":
             ops = []
             for op in payload.get("ops", []):
@@ -185,11 +204,16 @@ def run_usb_sync(local_root: str | Path, usb_root: str | Path, mode: str,
         if on_event:
             on_event(kind, payload)
 
+    # 取回时若U盘里根本没有对应目录，绝不能在本地做镜像删除
+    safe_mirror = mirror_delete and mode != "two"
+    if mode == "pull" and not target.is_dir():
+        safe_mirror = False
     runner = SyncRunner(
         client, Path(local_root), str(client.root), mode,
-        mirror_delete=mirror_delete and mode != "two",
+        mirror_delete=safe_mirror,
         include_hidden=include_hidden,
         on_event=_emit, cancel=cancel, dry_run=dry_run,
+        workers=workers, fast_local=True,
     )
     try:
         return runner.run()

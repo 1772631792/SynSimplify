@@ -74,7 +74,7 @@ _WIDGET_ATTRS = (
     "plan_sync", "plan_usb", "log_text", "cb_delete", "cb_hidden", "cb_wifi",
     "cb_delete2", "cb_hidden2", "cb_wifi2", "cb_p2p", "cb_usb_mirror",
     "cb_usb_hidden", "usb_dir_label", "usb_local_label",
-    "usb_target_label", "conn_pills",
+    "usb_target_label", "usb_pick_row", "conn_pills",
     "tab_buttons", "pages", "_tiles", "_usb_tiles", "side_status", "side_addr",
 )
 
@@ -286,6 +286,9 @@ class HostApp:
         self._last_status = ""
         self._rebuilding = False
         self._logs: list[str] = []
+        self._log_buffer: list[str] = []
+        self._ui_dirty = False
+        self._last_paint = 0.0
 
         self.running = False
         self.dry_run = False
@@ -296,6 +299,7 @@ class HostApp:
         self.cur_rel = ""
         self.cur_done = 0
         self.cur_total = 0
+        self.inflight: dict[str, tuple[int, int]] = {}
         self._started_at = 0.0
         self._finish_stats: dict = {}
 
@@ -722,6 +726,8 @@ class HostApp:
                                       font=(self.font, fs(10)), wraplength=380, justify="left",
                                       anchor="w")
         self.usb_dir_label.pack(anchor="w", pady=(2, 3))
+        self.usb_pick_row = tk.Frame(ucard.body, bg=P.CARD)
+        self.usb_pick_row.pack(fill="x", pady=(0, 4))
         self.usb_target_label = tk.Label(ucard.body, text="", bg=P.CARD, fg=P.ACCENT,
                                          font=(self.font, fs(8)), anchor="w",
                                          wraplength=380, justify="left")
@@ -930,12 +936,46 @@ class HostApp:
         self.usb_dir_label.configure(text=short_path(self.usb_dir, 52) if self.usb_dir
                                      else "还没选U盘目录")
         self.usb_local_label.configure(text=short_path(str(self.state.get_root()), 52))
+        if hasattr(self, "usb_pick_row"):
+            for child in self.usb_pick_row.winfo_children():
+                child.destroy()
         if self.usb_dir:
             target = usb_target_dir(self.usb_dir, self.state.get_root(), self.usb_name)
             self.usb_target_label.configure(text=f"实际同步到：{target}")
+            if hasattr(self, "usb_pick_row"):
+                try:
+                    children = sorted(
+                        [p for p in Path(self.usb_dir).iterdir() if p.is_dir()],
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+                except OSError:
+                    children = []
+                if children:
+                    tk.Label(self.usb_pick_row, text="U盘内文件夹", bg=P.CARD, fg=P.MUTED,
+                             font=(self.font, fs(8))).pack(side="left", padx=(0, 6))
+                    names = [p.name for p in children[:4]]
+                    if target.name not in names:
+                        names.insert(0, target.name)
+                    for name in names:
+                        pill = Pill(self.usb_pick_row, name, color=P.ACCENT,
+                                    font_family=self.font, size=fs(8), height=24,
+                                    solid=(name == target.name))
+                        pill.pack(side="left", padx=(0, 5))
+                        pill.configure(cursor="hand2")
+                        pill.bind("<ButtonRelease-1>",
+                                  lambda e, n=name: self.set_usb_name(n))
         else:
             self.usb_target_label.configure(text="")
         self._paint_usb_mode()
+
+    def set_usb_name(self, name: str) -> None:
+        clean = Path(str(name or "").replace("\\", "/")).name
+        if clean in (".", ".."):
+            clean = ""
+        self.usb_name = clean
+        update_config(usb_name=clean)
+        self._refresh_usb_labels()
+        if clean:
+            self.set_footer(f"U盘内文件夹：{clean}")
 
     def _paint_usb_mode(self) -> None:
         for key, tile in self._usb_tiles.items():
@@ -994,8 +1034,9 @@ class HostApp:
 
     def set_usb_dir(self, path: str) -> None:
         self.usb_dir = path
+        self.usb_name = ""
         self._refresh_usb_labels()
-        update_config(usb_dir=path)
+        update_config(usb_dir=path, usb_name="")
         self.set_footer(f"U盘中转目录：{path}")
 
     def auto_usb_dir(self) -> None:
@@ -1239,6 +1280,9 @@ class HostApp:
         self.cur_rel = ""
         self.cur_done = 0
         self.cur_total = 0
+        self.inflight = {}
+        self._ui_dirty = False
+        self._last_paint = 0.0
         self._started_at = time.perf_counter()
         self._clear_tree(panel)
         panel.empty_hint.place_forget()
@@ -1456,6 +1500,7 @@ class HostApp:
         else:
             panel.empty_hint.configure(text="两边完全一致，没有需要同步的文件")
             panel.empty_hint.place(relx=0.5, rely=0.5, anchor="center")
+        self._ui_dirty = True
 
     @property
     def _usb_running(self) -> bool:
@@ -1463,18 +1508,18 @@ class HostApp:
 
     def _apply_op_start(self, op: dict, panel: PlanPanel) -> None:
         kind = op["op"]
-        self.cur_rel = op.get("p", "")
-        self.cur_done = 0
-        self.cur_total = int(op.get("s", 0))
+        rel = op.get("p", "")
+        size = int(op.get("s", 0))
         if kind in ("push", "pull"):
-            panel.file_label.configure(text=short_path(self.cur_rel, 60))
-        iid = self.plan_iids.get(self.cur_rel)
+            self.inflight[rel] = (0, size)
+            panel.file_label.configure(text=short_path(rel, 60))
+        iid = self.plan_iids.get(rel)
         if iid is None:
             return
         labels = self._op_labels(self.state.p2p_mode, self._usb_running)
         label = labels.get(kind, (kind, "same"))[0]
-        size = human_size(op.get("s", 0)) if kind in ("push", "pull") else ""
-        panel.tree.item(iid, values=(label, self.cur_rel, size, "传输中 0%"))
+        text_size = human_size(op.get("s", 0)) if kind in ("push", "pull") else ""
+        panel.tree.item(iid, values=(label, rel, text_size, "传输中 0%"))
         try:
             panel.tree.see(iid)
         except tk.TclError:
@@ -1482,12 +1527,11 @@ class HostApp:
 
     def _apply_op_progress(self, payload: dict, panel: PlanPanel) -> None:
         rel = payload.get("p", "")
-        if rel != self.cur_rel:
-            return
         done = int(payload.get("done", 0))
-        total = int(payload.get("total", 0)) or self.cur_total
-        self.cur_done = done
-        self.cur_total = total
+        total = int(payload.get("total", 0))
+        if rel in self.inflight or total:
+            self.inflight[rel] = (done, total or self.inflight.get(rel, (0, 0))[1])
+        self.cur_rel = rel
         pct = int(done * 100 / total) if total else 0
         iid = self.plan_iids.get(rel)
         if iid is not None:
@@ -1495,7 +1539,7 @@ class HostApp:
             if len(values) == 4:
                 values[3] = f"传输中 {pct}%"
                 panel.tree.item(iid, values=values)
-        self._paint_progress(panel)
+        self._ui_dirty = True
 
     def _apply_op_done(self, payload: dict, panel: PlanPanel) -> None:
         rel = payload.get("p", "")
@@ -1523,25 +1567,25 @@ class HostApp:
                     values[3] = payload.get("why") or "跳过"
                 panel.tree.item(iid, values=values, tags=("done",))
         if kind in ("push", "pull"):
+            self.inflight.pop(rel, None)
             self.done_bytes += int(payload.get("bytes", 0) or 0)
-            self.cur_done = self.cur_total
         if kind not in ("mkdir_remote", "mkdir_local"):
             self._append_log(f"+ {kind}  {rel}")
-        self._paint_progress(panel)
-        self._paint_stats(panel)
+        self._ui_dirty = True
 
     def _apply_op_fail(self, payload: dict, panel: PlanPanel) -> None:
         self.counts["fail"] += 1
         rel = payload.get("p", "")
+        self.inflight.pop(rel, None)
         iid = self.plan_iids.get(rel)
         if iid is not None:
             values = list(panel.tree.item(iid, "values"))
             if len(values) == 4:
                 values[3] = "失败：" + str(payload.get("error", ""))[:60]
                 panel.tree.item(iid, values=values, tags=("fail",))
-        self.set_footer(f"{rel} 失败：{payload.get('error', '')}")
         self._append_log(f"× {rel}  {payload.get('error', '')}")
-        self._paint_stats(panel)
+        self.set_footer(f"{rel} 失败：{payload.get('error', '')}")
+        self._ui_dirty = True
 
     def _apply_finish(self, payload: dict, panel: PlanPanel) -> None:
         stats = payload.get("stats", {})
@@ -1551,6 +1595,7 @@ class HostApp:
         self.done_bytes = int(stats.get("up_bytes", 0)) + int(stats.get("down_bytes", 0))
         self.cur_total = 0
         self.cur_done = 0
+        self.inflight.clear()
         ratio = (self.done_bytes / self.total_bytes) if self.total_bytes else 1.0
         panel.progress.set_value(max(0.0, min(1.0, ratio)))
         self.counts["up"] = int(stats.get("up_files", 0))
@@ -1582,10 +1627,12 @@ class HostApp:
                 except tk.TclError:
                     pass
         self._append_log(f"= 完成：上行 {up} / 下行 {down} / 失败 {fail} · {elapsed:.1f}s")
+        self._flush_log()
         self.state.set_status("done" if not fail else "error")
 
     def _paint_progress(self, panel: PlanPanel) -> None:
-        done = self.done_bytes + (self.cur_done if self.cur_total else 0)
+        in_flight = sum(min(d, t or d) for d, t in self.inflight.values())
+        done = self.done_bytes + in_flight
         total = self.total_bytes
         ratio = (done / total) if total else (0.0 if self.running else 1.0)
         ratio = max(0.0, min(1.0, ratio))
@@ -1614,14 +1661,32 @@ class HostApp:
         self._logs.append(line)
         if len(self._logs) > 600:
             self._logs.pop(0)
+        self._log_buffer.append(line)
+        if len(self._log_buffer) > 600:
+            self._log_buffer = self._log_buffer[-600:]
+
+    def _flush_log(self) -> None:
+        if not self._log_buffer:
+            return
         if hasattr(self, "log_text"):
-            self.log_text.configure(state="normal")
-            self.log_text.insert("end", line + "\n")
-            self.log_text.configure(state="disabled")
-            self.log_text.see("end")
+            chunk = "\n".join(self._log_buffer) + "\n"
+            self._log_buffer.clear()
+            try:
+                self.log_text.configure(state="normal")
+                self.log_text.insert("end", chunk)
+                total_lines = int(self.log_text.index("end-1c").split(".")[0])
+                if total_lines > 600:
+                    self.log_text.delete("1.0", f"{total_lines - 600}.0")
+                self.log_text.configure(state="disabled")
+                self.log_text.see("end")
+            except tk.TclError:
+                pass
+        else:
+            self._log_buffer.clear()
 
     def clear_log(self) -> None:
         self._logs.clear()
+        self._log_buffer.clear()
         if hasattr(self, "log_text"):
             self.log_text.configure(state="normal")
             self.log_text.delete("1.0", "end")
@@ -1637,17 +1702,30 @@ class HostApp:
 
     # ------------------------------------------------------------ 轮询
     def _poll(self) -> None:
+        delay = 150
         if not self._rebuilding:
-            try:
-                while True:
+            processed = 0
+            while processed < 200:
+                try:
                     kind, payload = self.state.events.get_nowait()
-                    self._handle_event(kind, payload)
-            except queue.Empty:
-                pass
+                except queue.Empty:
+                    break
+                self._handle_event(kind, payload)
+                processed += 1
+            if processed >= 200 and not self.state.events.empty():
+                delay = 15   # 还有积压事件，尽快继续处理，但把界面刷新机会让出来
             self._refresh_peers()
-            if self.running and self.run_panel is not None:
-                self._paint_progress(self.run_panel)
-        self.root.after(150, self._poll)
+            now = time.perf_counter()
+            if self._ui_dirty and self.running and self.run_panel is not None:
+                if now - self._last_paint >= 0.08:
+                    self._paint_progress(self.run_panel)
+                    self._paint_stats(self.run_panel)
+                    self._ui_dirty = False
+                    self._last_paint = now
+            elif self._ui_dirty and not self.running:
+                self._ui_dirty = False
+            self._flush_log()
+        self.root.after(delay, self._poll)
 
     def run(self) -> None:
         self.root.mainloop()
