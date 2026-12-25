@@ -1525,7 +1525,8 @@ class HostApp:
         if kind in ("push", "pull"):
             self.done_bytes += int(payload.get("bytes", 0) or 0)
             self.cur_done = self.cur_total
-        self._append_log(f"+ {kind}  {rel}")
+        if kind not in ("mkdir_remote", "mkdir_local"):
+            self._append_log(f"+ {kind}  {rel}")
         self._paint_progress(panel)
         self._paint_stats(panel)
 

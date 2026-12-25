@@ -110,6 +110,10 @@ def scan_tree(root: Path, include_hidden: bool = False, limit: int = MAX_SCAN) -
                 if entry.is_symlink():
                     continue
                 st = entry.stat(follow_symlinks=False)
+                # Windows 的目录联接（junction，pnpm 的 node_modules 常用）不算符号链接，
+                # 但指向目录外时会被路径校验拒绝；与符号链接一样跳过，避免整棵外部树被搬走或报失败
+                if getattr(st, "st_reparse_tag", 0) in (0xA0000003, 0xA000000C):
+                    continue
                 if entry.is_dir(follow_symlinks=False):
                     items.append([rel, 0, int(st.st_mtime * 1000), 1])
                     stack.append((Path(entry.path), rel + "/"))
