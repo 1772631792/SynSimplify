@@ -53,6 +53,8 @@ def host_payload(state: HostState) -> bytes:
         "root": snap["root"],
         "ver": PROTO_VER,
         "busy": snap["status"] == "running",
+        "role": "host",
+        "p2p": bool(getattr(state, "p2p_mode", False)),
         "t": int(time.time() * 1000),
     }
     return (HOST + " " + json.dumps(reply, ensure_ascii=False)).encode("utf-8")
@@ -89,7 +91,23 @@ def discovery_loop(state: HostState, stop: threading.Event) -> None:
             state.events.put(("peers", {"count": len(state.peers_online())}))
             continue
 
+        p2p = bool(getattr(state, "p2p_mode", False))
+
+        # 电脑互传：两台电脑都主动广播 HOST，收到同模式的 HOST 就落地为候选。
+        if text.startswith(HOST):
+            incoming = _parse(text)
+            if (incoming.get("role") == "host") != p2p:
+                continue
+            if p2p and incoming.get("p2p") is not True:
+                continue  # 对方没开互传，不当作同步对象
+            if str(incoming.get("id") or "") == state.host_id:
+                continue
+            state.note_peer(ip, incoming)
+            continue
+
         if not text.startswith(DISCOVER):
+            continue
+        if p2p:  # 互传模式只和电脑连，不理手机的发现请求
             continue
 
         incoming = _parse(text)
@@ -194,6 +212,6 @@ def beacon_loop(state: HostState, stop: threading.Event, interval: float = BEACO
                     announced_none = True
                     state.events.put(("warn", {"text": "没有可用的网卡用于主动广播，手机可能需要手动填 IP"}))
 
-            stop.wait(interval)
+            stop.wait(0.5 if getattr(state, "p2p_mode", False) else interval)
     finally:
         beacon.close()

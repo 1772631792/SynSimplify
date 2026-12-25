@@ -27,6 +27,8 @@ from config import (
     APP_VER,
     DISCOVERY_PORT,
     HTTP_PORT,
+    app_dir,
+    is_removable,
     MODE_PULL,
     MODE_PUSH,
     MODE_TWO,
@@ -34,6 +36,8 @@ from config import (
     default_root,
     human_size,
     load_config,
+    usb_mode_desc,
+    usb_mode_label,
 )
 import lanscan
 import netinfo
@@ -41,16 +45,19 @@ from discovery import beacon_loop, discovery_loop
 from server import start_http
 from state import HostState
 from sync import PeerClient, SyncRunner
+from theme import apply_theme
+from ferry import default_usb_dir, run_usb_sync
 
 
 # ------------------------------------------------------------------ 无界面
 def _run_sync_cli(target: str, state: HostState, mode: str, mirror_delete: bool,
                   include_hidden: bool) -> int:
     host, _, port = target.replace("http://", "").partition(":")
+    default_port = HTTP_PORT if state.p2p_mode else 37131
     if not host:
-        print("[x] 地址格式：192.168.1.8:37131")
+        print(f"[x] 地址格式：192.168.1.8:{default_port}")
         return 2
-    client = PeerClient(host, int(port or 37131))
+    client = PeerClient(host, int(port or default_port))
     client.device_name = state.name
     client.device_id = state.host_id
 
@@ -92,6 +99,7 @@ def run_headless(state: HostState, port: int, args) -> int:
     print(f"[+] 同步文件夹：{state.get_root()}")
     print(f"[+] 服务地址：0.0.0.0:{state.port}  发现端口：{DISCOVERY_PORT}")
     print(f"[+] 找设备方式：{'只走 WiFi' if state.discover_mode == 'wifi' else '所有网卡'}")
+    print(f"[+] 模式：{'电脑互传（只连另一台电脑）' if state.p2p_mode else '电脑和手机'}")
     print("[+] Ctrl+C 结束")
 
     if args.sync:
@@ -111,6 +119,34 @@ def run_headless(state: HostState, port: int, args) -> int:
     finally:
         server.shutdown()
     return 0
+
+
+# ------------------------------------------------------------------ U盘摆渡
+def run_usb_cli(local_root: Path, usb_root: str, mode: str, mirror_delete: bool,
+                include_hidden: bool, dry: bool = False) -> int:
+    def on_event(kind: str, payload: dict) -> None:
+        if kind == "op_done":
+            print(f"[+] {payload.get('op')}  {payload.get('p')}")
+        elif kind == "op_fail":
+            print(f"[x] {payload.get('p')}  {payload.get('error')}")
+        elif kind == "phase":
+            print(f"[.] {payload.get('text')}")
+
+    print(f"[+] {APP_NAME} v{APP_VER} · U盘摆渡模式")
+    print(f"[+] 方向：{usb_mode_label(mode)}（{usb_mode_desc(mode)}）")
+    print(f"[+] 本机：{local_root}")
+    print(f"[+] U盘：{usb_root}")
+    try:
+        stats = run_usb_sync(local_root, usb_root, mode, mirror_delete,
+                             include_hidden, on_event=on_event, dry_run=dry)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[x] 摆渡失败：{type(exc).__name__}: {exc}")
+        return 1
+    print(f"[+] 上行 {stats['up_files']} 个 / {human_size(stats['up_bytes'])}，"
+          f"下行 {stats['down_files']} 个 / {human_size(stats['down_bytes'])}，"
+          f"失败 {stats['fail']}，用时 {stats['elapsed']:.2f}s"
+          + ("（预览，未改动文件）" if dry else ""))
+    return 0 if stats["fail"] == 0 else 1
 
 
 # ------------------------------------------------------------------ 扫描
@@ -324,6 +360,38 @@ def run_selftest() -> int:
         finally:
             fake.shutdown()
         check("扫描: 端口扫到手机并读出名字", bool(hit) and hit.get("name") == "探针手机")
+
+        # 11. 电脑互传：只认同模式的电脑 HOST，手机和旧模式电脑都要忽略
+        time.sleep(1.2)  # 等上一轮的发现线程释放 37120
+        p2p_state = HostState(base / "p2p", host_id="p2p-me", name="P2P-ME")
+        p2p_state.port = state_pc.port
+        p2p_state.p2p_mode = True
+        p2p_stop = threading.Event()
+        threading.Thread(target=discovery_loop, args=(p2p_state, p2p_stop), daemon=True).start()
+        time.sleep(0.3)
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            def fake_host(pid: str, role: str, p2p: bool) -> None:
+                payload = b"SYNSIMPLIFY/HOST " + json.dumps({
+                    "id": pid, "name": "PEER-" + pid, "port": 37721,
+                    "role": role, "p2p": p2p, "root": "/tmp/peer",
+                }).encode()
+                sender.sendto(payload, ("127.0.0.1", DISCOVERY_PORT))
+
+            fake_host("other-pc", "host", True)
+            time.sleep(0.3)
+            found = {p["id"] for p in p2p_state.peers_online()}
+            check("互传: 同模式电脑能被发现", "other-pc" in found)
+            fake_host("a-phone", "phone", True)
+            fake_host("old-pc", "host", False)
+            time.sleep(0.3)
+            found = {p["id"] for p in p2p_state.peers_online()}
+            check("互传: 手机和旧模式电脑被忽略",
+                  "a-phone" not in found and "old-pc" not in found)
+        finally:
+            p2p_stop.set()
+            sender.close()
     finally:
         client.close()
         server_pc.shutdown()
@@ -346,6 +414,12 @@ def main() -> int:
     parser.add_argument("--mode", default=MODE_PUSH, choices=(MODE_PUSH, MODE_PULL, MODE_TWO))
     parser.add_argument("--mirror-delete", action="store_true", help="删除对端多余的文件")
     parser.add_argument("--hidden", action="store_true", help="包含隐藏文件")
+    parser.add_argument("--p2p", action="store_true", help="电脑互传：只连另一台电脑")
+    parser.add_argument("--usb-dir", default="",
+                        help="U盘摆渡：中转目录（填 auto 自动识别U盘，不走网络）")
+    parser.add_argument("--usb-mode", default=MODE_PUSH, choices=(MODE_PUSH, MODE_PULL, MODE_TWO),
+                        help="U盘方向：push 收进U盘 / pull 取回本机 / two 双向合并")
+    parser.add_argument("--dry-run", action="store_true", help="只预览差异，不改动文件")
     args = parser.parse_args()
 
     if args.selftest:
@@ -355,12 +429,25 @@ def main() -> int:
         return run_scan()
 
     cfg = load_config()
+    apply_theme(str(cfg.get("theme") or "light"))
     port = args.port or int(cfg.get("port") or HTTP_PORT)
     root = Path(args.dir or cfg.get("root") or default_root())
+
+    if args.usb_dir:
+        usb_root = default_usb_dir() if args.usb_dir == "auto" else args.usb_dir
+        if not usb_root:
+            print("[x] 没自动找到U盘，请用 --usb-dir 指定中转目录")
+            return 1
+        return run_usb_cli(root, usb_root, args.usb_mode,
+                           bool(cfg.get("usb_mirror")) or args.mirror_delete,
+                           args.hidden or bool(cfg.get("include_hidden")),
+                           dry=args.dry_run)
+
     state = HostState(root, host_id=str(cfg.get("id") or "synsimplify"),
                       name=str(cfg.get("name") or socket.gethostname()))
     state.port = port
     state.discover_mode = "wifi" if cfg.get("discover_mode") == "wifi" else "auto"
+    state.p2p_mode = bool(cfg.get("p2p_mode")) or bool(args.p2p)
 
     if args.no_gui or args.sync:
         return run_headless(state, port, args)
@@ -373,7 +460,8 @@ def main() -> int:
         return 1
 
     try:
-        app = HostApp(state, port, cfg)
+        app = HostApp(state, port, cfg,
+                      start_tab="usb" if is_removable(app_dir()) else "sync")
     except Exception as exc:  # noqa: BLE001
         print(f"界面启动失败：{exc}")
         print("可以改用：python main.py --no-gui")

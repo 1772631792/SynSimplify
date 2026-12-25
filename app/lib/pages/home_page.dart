@@ -62,7 +62,9 @@ class _HomePageState extends State<HomePage> {
                     _header(context),
                     const SizedBox(height: 16),
                     _connectionCard(context),
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 12),
+                    _modeCard(),
+                    const SizedBox(height: 12),
                     _folderCard(context),
                     const SizedBox(height: 12),
                     _directionCard(),
@@ -448,6 +450,121 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  // ------------------------------------------------------------ 连接模式
+  Widget _modeCard() {
+    final p2p = app.settings.p2pMode;
+    return GlassCard(
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const SectionLabel('连接模式', padding: EdgeInsets.only(left: 2)),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: _modeTile(
+                  icon: Icons.desktop_windows_rounded,
+                  title: '电脑同步',
+                  sub: '和电脑互相同步',
+                  selected: !p2p,
+                  color: Palette.accent,
+                  onTap: () => app.setP2pMode(false),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _modeTile(
+                  icon: Icons.smartphone_rounded,
+                  title: '手机互传',
+                  sub: '连另一台手机',
+                  selected: p2p,
+                  color: Palette.mint,
+                  onTap: () => app.setP2pMode(true),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _modeTile({
+    required IconData icon,
+    required String title,
+    required String sub,
+    required bool selected,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(16),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 11),
+        decoration: BoxDecoration(
+          gradient: selected
+              ? LinearGradient(colors: [
+                  color.withValues(alpha: 0.22),
+                  color.withValues(alpha: 0.06),
+                ])
+              : null,
+          color: selected ? null : Colors.white.withValues(alpha: 0.035),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: selected
+                ? color.withValues(alpha: 0.55)
+                : Colors.white.withValues(alpha: 0.08),
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                gradient: selected
+                    ? LinearGradient(colors: [color, color.withValues(alpha: 0.65)])
+                    : null,
+                color: selected ? null : Colors.white.withValues(alpha: 0.06),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(icon, size: 17,
+                  color: selected ? Colors.white : Palette.textDim),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: selected ? Palette.text : Palette.textDim,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    sub,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Palette.textMuted, fontSize: 10.5),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   // ------------------------------------------------------------ 文件夹
   Widget _folderCard(BuildContext context) {
     final remote = app.remoteRoot;
@@ -648,13 +765,6 @@ class _HomePageState extends State<HomePage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const SectionLabel('选项', padding: EdgeInsets.only(left: 2)),
-          const SizedBox(height: 4),
-          ToggleRow(
-            title: '手机互传模式',
-            subtitle: '只和另一台手机连，网内只有两台时秒连',
-            value: app.settings.p2pMode,
-            onChanged: app.setP2pMode,
-          ),
           const SizedBox(height: 6),
           ToggleRow(
             title: '删除对方多余的文件',

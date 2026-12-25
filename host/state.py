@@ -25,6 +25,8 @@ class HostState:
         self.peers: dict[str, dict] = {}
         # auto：所有网卡都广播；wifi：只从无线网卡广播（同时插网线时用）
         self.discover_mode = "auto"
+        # 电脑互传：只认另一台电脑的 HOST，不把手机当同步对象
+        self.p2p_mode = False
         # 最近一次收到手机广播的来源，用来区分「广播没到」和「广播到了但连不上」
         self.last_discover_ip = ""
         self.last_discover_at = 0.0
@@ -53,20 +55,24 @@ class HostState:
         self._ensure_root()
         self.events.put(("root", {"root": str(path)}))
 
-    # ---------------------------------------------------------------- 手机
+    # ---------------------------------------------------------------- 对端设备
     def note_peer(self, ip: str, info: dict | None = None) -> dict:
         info = info or {}
-        pid = str(info.get("id") or ip or "phone")
+        role = str(info.get("role") or ("host" if self.p2p_mode else "phone"))
+        pid = str(info.get("id") or ip or ("pc" if self.p2p_mode else "phone"))
         with self._lock:
             peer = self.peers.setdefault(pid, {
-                "id": pid, "ip": ip, "name": "手机", "port": 0, "root": "", "hue": 0,
-                "last_seen": 0.0, "app": "",
+                "id": pid, "ip": ip,
+                "name": "电脑" if role == "host" else "手机",
+                "port": 0, "root": "", "hue": 0,
+                "last_seen": 0.0, "app": "", "role": role,
             })
             if ip:
                 peer["ip"] = ip
             for key in ("name", "root", "app"):
                 if info.get(key):
                     peer[key] = str(info[key])
+            peer["role"] = role
             if info.get("port"):
                 peer["port"] = int(info["port"])
             if info.get("hue") is not None:
@@ -74,13 +80,17 @@ class HostState:
             if not peer.get("hue"):
                 peer["hue"] = hue_from_id(pid)
             peer["last_seen"] = time.time()
-            peer["port"] = peer.get("port") or 37131
+            peer["port"] = peer.get("port") or (HTTP_PORT if role == "host" else 37131)
             return dict(peer)
 
     def peers_online(self) -> list[dict]:
         now = time.time()
         with self._lock:
-            alive = [dict(p) for p in self.peers.values() if now - p["last_seen"] < ONLINE_WINDOW]
+            alive = [
+                dict(p) for p in self.peers.values()
+                if now - p["last_seen"] < ONLINE_WINDOW
+                and ((p.get("role") == "host") == self.p2p_mode)
+            ]
         alive.sort(key=lambda p: p["name"].lower())
         return alive
 

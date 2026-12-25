@@ -83,6 +83,8 @@ def make_handler(state: HostState, port: int):
                     "rootName": Path(snap["root"]).name or snap["root"],
                     "ver": PROTO_VER,
                     "app": APP_VER,
+                    "role": "host",
+                    "p2p": bool(getattr(state, "p2p_mode", False)),
                     "status": snap["status"],
                     "busy": snap["status"] == "running",
                 })

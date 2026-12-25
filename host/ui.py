@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tkinter 主界面：左边选文件夹和方向，右边选手机、看同步计划。"""
+"""电脑端主界面：浅色侧边栏选项卡 + 圆角卡片，支持网络同步与 U盘摆渡。"""
 
 from __future__ import annotations
 
@@ -22,66 +22,60 @@ from config import (
     MODE_PUSH,
     MODE_TWO,
     PROTO_VER,
+    app_dir,
     default_root,
     human_size,
     local_ip,
+    mode_desc,
     mode_label,
+    removable_drives,
     short_path,
     update_config,
+    usb_mode_desc,
+    usb_mode_label,
 )
 import lanscan
 import netinfo
 from discovery import beacon_loop, discovery_loop
 from draw import (
     Avatar,
+    Card,
     CheckBox,
     DirectionTile,
     GhostButton,
     GradientButton,
+    Pill,
     ProgressBar,
     _round_rect,
-    blend,
     dot,
     gradient_round,
-    gradient_strip,
     mix_bg,
 )
 from server import start_http
 from state import HostState
 from sync import PeerClient, SyncRunner
-from theme import (
-    ACCENT,
-    ACCENT2,
-    BG,
-    CARD,
-    CARD2,
-    CYAN,
-    ERR,
-    MINT,
-    MUTED,
-    OK,
-    PANEL,
-    PINK,
-    STROKE,
-    SUB,
-    TEXT,
-    WARN,
-    pick_font,
-)
+from theme import P, apply_theme, fs, pick_font, toggle_theme
+from ferry import default_usb_dir, run_usb_sync
 
 MODE_COLORS = {
-    MODE_PUSH: (ACCENT, ACCENT2),
-    MODE_PULL: (MINT, CYAN),
-    MODE_TWO: (PINK, ACCENT2),
-}
-
-MODE_DESC = {
-    MODE_PUSH: "电脑上的新文件覆盖到手机，日常最常用",
-    MODE_PULL: "手机上的新文件覆盖到电脑",
-    MODE_TWO: "两边取新、缺的补齐，谁也丢不了",
+    MODE_PUSH: (P.ACCENT, P.ACCENT2),
+    MODE_PULL: (P.BLUE, P.CYAN),
+    MODE_TWO: (P.VIOLET, P.PINK),
 }
 
 MAX_ROWS = 4000
+TABS = ("sync", "usb", "settings", "log")
+
+_WIDGET_ATTRS = (
+    "status_pill", "addr_btn", "subtitle_label", "footer_label", "peer_title",
+    "peer_badge", "peer_box", "remote_label", "remote_hint", "remote_card",
+    "dir_label", "dir_hint", "btn_scan", "btn_sync", "btn_preview",
+    "btn_usb_sync", "btn_usb_preview", "btn_theme", "btn_theme2", "addr_info",
+    "plan_sync", "plan_usb", "log_text", "cb_delete", "cb_hidden", "cb_wifi",
+    "cb_delete2", "cb_hidden2", "cb_wifi2", "cb_p2p", "cb_usb_mirror",
+    "cb_usb_hidden", "usb_dir_label", "usb_local_label", "conn_pills",
+    "tab_buttons", "pages", "_tiles", "_usb_tiles", "side_status", "side_addr",
+)
 
 
 def bundled_icon() -> Path | None:
@@ -93,44 +87,185 @@ def bundled_icon() -> Path | None:
     return None
 
 
+def _mode_colors(mode: str) -> tuple[str, str]:
+    if mode == MODE_PULL:
+        return (P.BLUE, P.CYAN)
+    if mode == MODE_TWO:
+        return (P.VIOLET, P.PINK)
+    return (P.ACCENT, P.ACCENT2)
+
+
+class PlanPanel:
+    """可复用的「同步计划 + 进度 + 统计」面板，网络同步和U盘摆渡共用。"""
+
+    def __init__(self, parent, font: str, on_stop):
+        self.font = font
+        self.card = Card(parent)
+        body = self.card.body
+
+        head = tk.Frame(body, bg=P.CARD)
+        head.pack(fill="x")
+        tk.Label(head, text="同步计划与进度", bg=P.CARD, fg=P.TEXT,
+                 font=(font, fs(11), "bold")).pack(side="left")
+        self.badge = Pill(head, "待同步", color=P.MINT, font_family=font, size=fs(8))
+        self.badge.pack(side="left", padx=(10, 0))
+
+        tree_holder = tk.Frame(body, bg=P.CARD)
+        tree_holder.pack(fill="both", expand=True, pady=(10, 8))
+        tree_holder.grid_rowconfigure(0, weight=1)
+        tree_holder.grid_columnconfigure(0, weight=1)
+
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Sync.Treeview", background=P.CARD, fieldbackground=P.CARD,
+                        foreground=P.TEXT, borderwidth=0, rowheight=29,
+                        font=(font, fs(9)))
+        style.configure("Sync.Treeview.Heading", background=P.CARD2, foreground=P.SUB,
+                        borderwidth=0, relief="flat", font=(font, fs(8), "bold"),
+                        padding=(3, 7))
+        style.map("Sync.Treeview.Heading", background=[("active", P.CARD2)],
+                  foreground=[("active", P.TEXT)])
+        style.map("Sync.Treeview", background=[("selected", mix_bg(P.ACCENT, 0.14, P.CARD))],
+                  foreground=[("selected", P.TEXT)])
+
+        self.tree = ttk.Treeview(tree_holder, columns=("dir", "file", "size", "state"),
+                                 show="headings", style="Sync.Treeview", selectmode="browse")
+        for col, text, width, anchor, stretch in (
+            ("dir", "方向", 66, "w", False),
+            ("file", "文件", 140, "w", True),
+            ("size", "大小", 58, "e", False),
+            ("state", "状态", 102, "w", False),
+        ):
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=width, minwidth=70, stretch=stretch, anchor=anchor)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+
+        scroll = tk.Scrollbar(tree_holder, orient="vertical", command=self.tree.yview,
+                              bg=P.CARD2, troughcolor=P.CARD, activebackground=P.STROKE,
+                              highlightthickness=0, bd=0, width=10,
+                              elementborderwidth=0, relief="flat")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scroll.set)
+        self._configure_tags()
+
+        self.empty_hint = tk.Label(body, text="选择方向和文件夹后，点「立即同步」",
+                                   bg=P.CARD, fg=P.MUTED, font=(font, fs(9)))
+        self.empty_hint.place(relx=0.5, rely=0.52, anchor="center")
+
+        line = tk.Frame(body, bg=P.CARD)
+        line.pack(fill="x", pady=(2, 6))
+        line.grid_columnconfigure(0, weight=1)
+        self.file_label = tk.Label(line, text="尚未开始", bg=P.CARD, fg=P.SUB,
+                                   font=(font, fs(9)), anchor="w")
+        self.file_label.grid(row=0, column=0, sticky="w")
+        self.bytes_label = tk.Label(line, text="", bg=P.CARD, fg=P.SUB,
+                                    font=(font, fs(9)), anchor="e")
+        self.bytes_label.grid(row=0, column=1, sticky="e", padx=(10, 8))
+        self.btn_stop = GhostButton(line, "停止", command=on_stop, width=58, height=26,
+                                    bg=P.CARD, fg=P.ERR, font=(font, fs(8)), color=P.ERR,
+                                    radius=8)
+        self.btn_stop.grid(row=0, column=2, sticky="e")
+        self.btn_stop.grid_remove()
+
+        self.progress = ProgressBar(body, height=8, bg=P.CARD, colors=MODE_COLORS[MODE_PUSH])
+        self.progress.pack(fill="x")
+
+        stats = tk.Frame(body, bg=P.CARD)
+        stats.pack(fill="x", pady=(10, 0))
+        for i in range(4):
+            stats.grid_columnconfigure(i, weight=1)
+        self.stat_labels: dict[str, tk.Label] = {}
+        for i, (key, label, color) in enumerate((
+            ("up", "上行", P.ACCENT), ("down", "下行", P.BLUE),
+            ("skip", "跳过", P.WARN), ("spend", "耗时", P.SUB),
+        )):
+            cell = tk.Frame(stats, bg=P.CARD2, highlightbackground=P.STROKE,
+                            highlightthickness=1)
+            cell.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+            value = tk.Label(cell, text="—", bg=P.CARD2, fg=color,
+                             font=(font, fs(12), "bold"), anchor="w")
+            value.pack(fill="x", padx=10, pady=(7, 0))
+            tk.Label(cell, text=label, bg=P.CARD2, fg=P.MUTED,
+                     font=(font, fs(8)), anchor="w").pack(fill="x", padx=10, pady=(0, 7))
+            self.stat_labels[key] = value
+
+    def _configure_tags(self) -> None:
+        self.tree.tag_configure("push", foreground=P.ACCENT)
+        self.tree.tag_configure("pull", foreground=P.BLUE)
+        self.tree.tag_configure("del", foreground=P.ERR)
+        self.tree.tag_configure("same", foreground=P.MUTED)
+        self.tree.tag_configure("skip", foreground=P.WARN)
+        self.tree.tag_configure("done", foreground=P.SUB)
+        self.tree.tag_configure("fail", foreground=P.ERR)
+        self.tree.tag_configure("dir", foreground=P.SUB)
+
+    def refresh(self) -> None:
+        self.card.refresh()
+        self.empty_hint.configure(bg=P.CARD, fg=P.MUTED)
+        self.file_label.configure(bg=P.CARD, fg=P.SUB)
+        self.bytes_label.configure(bg=P.CARD, fg=P.SUB)
+        self.badge.refresh()
+        self.btn_stop.refresh()
+        self.progress.refresh()
+        self._configure_tags()
+        for label in self.stat_labels.values():
+            label.configure(bg=P.CARD2)
+            for sibling in label.master.winfo_children():
+                sibling.configure(bg=P.CARD2)
+                if isinstance(sibling, tk.Frame):
+                    sibling.configure(highlightbackground=P.STROKE)
+        self.card._paint()
+
+
 class HostApp:
-    def __init__(self, state: HostState, port: int, cfg: dict):
+    def __init__(self, state: HostState, port: int, cfg: dict, start_tab: str = "sync"):
         import tkinter.font as tkfont
 
         self.state = state
         self.port = port
         self.cfg = cfg
         self.stop = threading.Event()
-        self.font = pick_font(tkfont)
 
+        # 逻辑状态（重建界面时不丢）
+        self.tab = start_tab if start_tab in TABS else "sync"
         self.mode = str(cfg.get("mode") or MODE_PUSH)
         if self.mode not in MODE_COLORS:
             self.mode = MODE_PUSH
+        self.usb_mode = str(cfg.get("usb_mode") or MODE_PUSH)
+        if self.usb_mode not in MODE_COLORS:
+            self.usb_mode = MODE_PUSH
+        self.usb_dir = str(cfg.get("usb_dir") or default_usb_dir() or "")
+        self.state.p2p_mode = bool(cfg.get("p2p_mode"))
         self.selected_peer_id = str(cfg.get("peer_id") or "")
         self.peers: list[dict] = []
         self._peer_sig = None
         self._nudge = ""
         self._scanning = False
-        self._tiles: dict[str, DirectionTile] = {}
+        self._last_status = ""
+        self._rebuilding = False
+        self._logs: list[str] = []
 
         self.running = False
         self.dry_run = False
+        self.run_panel: PlanPanel | None = None
         self.plan_iids: dict[str, str] = {}
         self.total_bytes = 0
         self.done_bytes = 0
         self.cur_rel = ""
         self.cur_done = 0
         self.cur_total = 0
-        self.counts = {"up": 0, "down": 0, "skip": 0, "fail": 0}
         self._started_at = 0.0
         self._finish_stats: dict = {}
-        self._last_status = ""
 
         self.root = tk.Tk()
-        self.root.title(f"{APP_NAME} · 同网双向同步")
-        self.root.configure(bg=BG)
-        self.root.geometry("1240x950")
-        self.root.minsize(1080, 800)
+        self.font = pick_font(tkfont)
+        self.root.title(f"{APP_NAME} · 简同步")
+        self.root.configure(bg=P.BG)
+        self.root.geometry("1280x860")
+        self.root.minsize(1060, 720)
 
         icon = bundled_icon()
         if icon is not None:
@@ -141,6 +276,7 @@ class HostApp:
 
         self._build()
         self._start_servers()
+        self._select_tab(self.tab)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(80, self._dark_titlebar)
         self.root.after(120, self._poll)
@@ -153,21 +289,21 @@ class HostApp:
         self.port = self.state.port
         threading.Thread(target=discovery_loop, args=(self.state, self.stop), daemon=True).start()
         threading.Thread(target=beacon_loop, args=(self.state, self.stop), daemon=True).start()
-        self.addr_label.configure(text=f"{local_ip()}:{self.port}")
-        self.set_footer("已就绪：手机打开 SynSimplify，同一个 WiFi 会自动发现这台电脑")
+        self._refresh_addr()
+        self.set_footer("已就绪：另一台电脑也开启「电脑互传模式」后会自动互相发现"
+                        if self.state.p2p_mode
+                        else "已就绪：手机打开 SynSimplify，同一个 WiFi 会自动发现这台电脑")
 
-        # 常见坑：无线网卡在，但压根没连上 WiFi（只有网线）
         if netinfo.wireless_down() and not [n for n in netinfo.nics() if n.wireless]:
-            self.set_footer("提示：检测到无线网卡但未连接 WiFi —— 手机若走 WiFi，需要先让电脑连上同一个无线网络")
+            self.set_footer("提示：检测到无线网卡但未连接 WiFi —— 手机若走 WiFi，需要先连上同一个网络")
 
     def _dark_titlebar(self) -> None:
         if sys.platform != "win32":
             return
         try:
             import ctypes
-
             hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-            flag = ctypes.c_int(1)
+            flag = ctypes.c_int(1 if P.THEME == "dark" else 0)
             for attr in (20, 19):
                 ctypes.windll.dwmapi.DwmSetWindowAttribute(
                     hwnd, attr, ctypes.byref(flag), ctypes.sizeof(flag))
@@ -186,379 +322,590 @@ class HostApp:
         except Exception:
             pass
 
-    # ------------------------------------------------------------ 界面
+    # ------------------------------------------------------------ 整体布局
+    def _clear_widget_refs(self) -> None:
+        for name in _WIDGET_ATTRS:
+            try:
+                delattr(self, name)
+            except AttributeError:
+                pass
+
     def _build(self) -> None:
         root = self.root
-        root.grid_columnconfigure(0, weight=1)
-        root.grid_rowconfigure(2, weight=1)
+        root.configure(bg=P.BG)
+        self._clear_widget_refs()
+        for child in root.winfo_children():
+            child.destroy()
 
-        strip = tk.Canvas(root, height=3, bg=BG, highlightthickness=0, bd=0)
-        strip.grid(row=0, column=0, sticky="ew")
-        strip.bind("<Configure>", lambda e: gradient_strip(strip, e.width, 3, ACCENT, ACCENT2, BG))
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(1, weight=1)
 
         self._build_header()
 
-        body = tk.Frame(root, bg=BG)
-        body.grid(row=2, column=0, sticky="nsew", padx=20)
+        body = tk.Frame(root, bg=P.BG)
+        body.grid(row=1, column=0, sticky="nsew", padx=16, pady=(10, 4))
+        body.grid_columnconfigure(1, weight=1)
+        body.grid_rowconfigure(0, weight=1)
 
-        # 左栏卡片较多，窗口不高时会超出底部，放进画布用滚轮上下看
-        left_wrap = tk.Frame(body, bg=BG, width=356)
-        left_wrap.pack(side="left", fill="y")
-        left_wrap.pack_propagate(False)
+        self._build_sidebar(body)
+        content = tk.Frame(body, bg=P.BG)
+        content.grid(row=0, column=1, sticky="nsew", padx=(14, 0))
+        content.grid_columnconfigure(0, weight=1)
+        content.grid_rowconfigure(0, weight=1)
+        self.content = content
 
-        # 主按钮固定在左栏底部，永远看得见；上面那堆卡片放不下就滚
-        btn_holder = tk.Frame(left_wrap, bg=BG)
-        btn_holder.pack(side="bottom", fill="x", pady=(8, 2))
+        self.pages: dict[str, tk.Frame] = {}
+        for key in TABS:
+            page = tk.Frame(content, bg=P.BG)
+            page.grid(row=0, column=0, sticky="nsew")
+            self.pages[key] = page
+        self._build_sync_tab(self.pages["sync"])
+        self._build_usb_tab(self.pages["usb"])
+        self._build_settings_tab(self.pages["settings"])
+        self._build_log_tab(self.pages["log"])
 
-        left_canvas = tk.Canvas(left_wrap, bg=BG, highlightthickness=0, bd=0)
-        left_canvas.pack(side="top", fill="both", expand=True)
-        left = tk.Frame(left_canvas, bg=BG)
-        left_win = left_canvas.create_window((0, 0), window=left, anchor="nw")
-
-        def _sync_left(_event=None) -> None:
-            left_canvas.configure(scrollregion=left_canvas.bbox("all"))
-            left_canvas.itemconfigure(left_win, width=left_canvas.winfo_width())
-            box = left_canvas.bbox("all")
-            if box and box[3] <= left_canvas.winfo_height() + 1:
-                left_canvas.yview_moveto(0)
-
-        def _on_left_wheel(event) -> None:
-            box = left_canvas.bbox("all")
-            if not box or box[3] <= left_canvas.winfo_height():
-                return
-            left_canvas.yview_scroll(-1 if getattr(event, "delta", 0) > 0 else 1, "units")
-
-        left.bind("<Configure>", _sync_left)
-        left_canvas.bind("<Configure>", _sync_left)
-
-        self._build_folder_cards(left)
-        self._build_direction_card(left)
-        self._build_options_card(left)
-        self._build_buttons(btn_holder)
-
-        left_canvas.after(60, lambda: left_canvas.yview_moveto(0))
-
-        self._bind_wheel(left, _on_left_wheel)
-        left_canvas.bind("<MouseWheel>", _on_left_wheel)
-
-        self._build_right(body)
-
-        footer = tk.Frame(root, bg=BG)
-        footer.grid(row=3, column=0, sticky="ew", padx=22, pady=(10, 12))
+        footer = tk.Frame(root, bg=P.HEADER, height=34)
+        footer.grid(row=2, column=0, sticky="ew")
         footer.grid_columnconfigure(0, weight=1)
-        self.footer_label = tk.Label(footer, text="启动中…", bg=BG, fg=MUTED,
-                                     font=(self.font, 9), anchor="w")
-        self.footer_label.grid(row=0, column=0, sticky="w")
+        self.footer_label = tk.Label(footer, text="启动中…", bg=P.HEADER, fg=P.SUB,
+                                     font=(self.font, fs(9)), anchor="w")
+        self.footer_label.grid(row=0, column=0, sticky="w", padx=20)
         tk.Label(footer, text=f"v{APP_VER} · 协议 v{PROTO_VER} · 端口 {DISCOVERY_PORT}/{self.port}",
-                 bg=BG, fg=MUTED, font=(self.font, 9)).grid(row=0, column=1, sticky="e")
+                 bg=P.HEADER, fg=P.MUTED, font=(self.font, fs(9))).grid(row=0, column=1, sticky="e", padx=20)
 
     def _build_header(self) -> None:
-        header = tk.Frame(self.root, bg=BG)
-        header.grid(row=1, column=0, sticky="ew", padx=22, pady=(16, 14))
+        header = tk.Frame(self.root, bg=P.HEADER, height=68)
+        header.grid(row=0, column=0, sticky="ew")
+        header.grid_propagate(False)
         header.grid_columnconfigure(2, weight=1)
 
-        logo = tk.Canvas(header, width=48, height=48, bg=BG, highlightthickness=0, bd=0)
-        logo.grid(row=0, column=0, rowspan=2, sticky="w")
-        gradient_round(logo, 48, 48, 15, ACCENT, ACCENT2, BG)
-        # 双向箭头：下箭头（电脑→手机）+ 上箭头（手机→电脑）
-        logo.create_line(18, 13, 18, 33, fill="#FFFFFF", width=3, capstyle=tk.ROUND)
-        logo.create_polygon(13, 27, 23, 27, 18, 36, fill="#FFFFFF", outline="")
-        logo.create_line(31, 36, 31, 16, fill="#EAF1FF", width=3, capstyle=tk.ROUND)
-        logo.create_polygon(26, 22, 36, 22, 31, 13, fill="#EAF1FF", outline="")
+        logo = tk.Canvas(header, width=42, height=42, bg=P.HEADER,
+                         highlightthickness=0, bd=0)
+        logo.grid(row=0, column=0, sticky="w", padx=(20, 0))
+        gradient_round(logo, 42, 42, 12, P.ACCENT, P.ACCENT2, P.HEADER)
+        logo.create_line(15, 11, 15, 29, fill="#FFFFFF", width=3, capstyle=tk.ROUND)
+        logo.create_polygon(10, 24, 20, 24, 15, 33, fill="#FFFFFF", outline="")
+        logo.create_line(28, 32, 28, 14, fill="#EAF9F5", width=3, capstyle=tk.ROUND)
+        logo.create_polygon(23, 19, 33, 19, 28, 10, fill="#EAF9F5", outline="")
 
-        tk.Label(header, text="SynSimplify", bg=BG, fg=TEXT,
-                 font=(self.font, 19, "bold")).grid(row=0, column=1, sticky="sw", padx=(13, 0))
-        tk.Label(header, text="同一 WiFi · 双向文件夹同步", bg=BG, fg=SUB,
-                 font=(self.font, 9)).grid(row=1, column=1, sticky="nw", padx=(13, 0))
+        tcol = tk.Frame(header, bg=P.HEADER)
+        tcol.grid(row=0, column=1, sticky="w", padx=(13, 0))
+        tk.Label(tcol, text="SynSimplify", bg=P.HEADER, fg=P.TEXT,
+                 font=(self.font, fs(17), "bold")).pack(anchor="w")
+        self.subtitle_label = tk.Label(
+            tcol, text="同一 WiFi 双向同步 · U盘摆渡 · 电脑互传",
+            bg=P.HEADER, fg=P.SUB, font=(self.font, fs(9)))
+        self.subtitle_label.pack(anchor="w", pady=(1, 0))
 
-        right = tk.Frame(header, bg=BG)
-        right.grid(row=0, column=3, rowspan=2, sticky="e")
-        status_row = tk.Frame(right, bg=BG)
-        status_row.pack(anchor="e")
-        self.status_dot = tk.Canvas(status_row, width=10, height=10, bg=BG,
-                                    highlightthickness=0, bd=0)
-        self.status_dot.pack(side="left", pady=(1, 0))
-        dot(self.status_dot, 5, 5, WARN)
-        self.status_label = tk.Label(status_row, text="等待手机连接", bg=BG, fg=WARN,
-                                     font=(self.font, 10, "bold"))
-        self.status_label.pack(side="left", padx=(7, 0))
+        right = tk.Frame(header, bg=P.HEADER)
+        right.grid(row=0, column=3, sticky="e", padx=20)
+        self.status_pill = Pill(right, "等待连接", color=P.WARN, font_family=self.font, size=fs(9))
+        self.status_pill.pack(side="left", padx=(0, 10))
+        self.addr_btn = GhostButton(right, "0.0.0.0:37121", command=self.copy_address,
+                                    width=136, height=30, bg=P.HEADER, fg=P.ACCENT,
+                                    font=(self.font, fs(9)), color=P.STROKE, radius=10)
+        self.addr_btn.pack(side="left")
+        self._refresh_addr()
 
-        self.addr_label = tk.Label(right, text="0.0.0.0:37121", bg=BG, fg=ACCENT,
-                                   font=(self.font, 9), cursor="hand2")
-        self.addr_label.pack(anchor="e", pady=(4, 0))
-        self.addr_label.bind("<Button-1>", lambda e: self.copy_address())
+        line = tk.Canvas(header, height=1, bg=P.HEADER, highlightthickness=0, bd=0)
+        line.grid(row=1, column=0, columnspan=4, sticky="ew")
+        line.create_line(0, 0, 2000, 0, fill=P.STROKE)
 
-    @staticmethod
-    def _bind_wheel(widget, handler) -> None:
-        """tk 的滚轮事件不会冒泡，得挨个控件绑一遍。"""
-        for child in widget.winfo_children():
-            HostApp._bind_wheel(child, handler)
-        try:
-            widget.bind("<MouseWheel>", handler)
-        except Exception:  # noqa: BLE001
-            pass
+    def _build_sidebar(self, parent) -> None:
+        sidebar = Card(parent, radius=14, pad=14, shadow=True)
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        body = sidebar.body
+        body.configure(width=150)
+        body.grid_propagate(False)
+        body.grid_columnconfigure(0, weight=1)
 
-    def _card(self, parent, title: str):
-        """圆角卡片：Canvas 画底，内容放在上面，高度跟着内容走。"""
-        outer = tk.Canvas(parent, bg=parent.cget("bg"), highlightthickness=0, bd=0, height=72)
-        outer.pack(fill="x", pady=(0, 10))
+        tk.Label(body, text="功能", bg=P.CARD, fg=P.MUTED,
+                 font=(self.font, fs(9), "bold"), anchor="w").pack(fill="x", pady=(2, 12))
 
-        inner = tk.Frame(outer, bg=CARD)
-        win = outer.create_window(16, 12, window=inner, anchor="nw")
-        box = {"h": 0}
-
-        def _paint() -> None:
-            outer.delete("bg")
-            w = outer.winfo_width()
-            h = outer.winfo_height()
-            if w < 4 or h < 4:
-                return
-            _round_rect(outer, 0, 0, w - 1, h - 1, 16, fill=CARD, outline=STROKE, tags="bg")
-            outer.tag_lower("bg")
-
-        def _fit(_event=None) -> None:
-            w = max(160, outer.winfo_width())
-            inner.update_idletasks()
-            want = inner.winfo_reqheight() + 24
-            if want != box["h"]:
-                box["h"] = want
-                outer.configure(height=want)
-            outer.coords(win, 16, 12)
-            outer.itemconfigure(win, width=w - 32)
-            _paint()
-
-        outer.bind("<Configure>", _fit)
-        inner.bind("<Configure>", _fit)
-        outer.after_idle(_fit)
-
-        tk.Label(inner, text=title, bg=CARD, fg=MUTED,
-                 font=(self.font, 8, "bold")).pack(anchor="w", pady=(0, 3))
-        return inner
-
-    def _build_folder_cards(self, parent) -> None:
-        inner = self._card(parent, "本机文件夹 · 电脑")
-        self.dir_label = tk.Label(inner, text="", bg=CARD, fg=TEXT, font=(self.font, 9),
-                                  wraplength=292, justify="left", anchor="w")
-        self.dir_label.pack(anchor="w", pady=(7, 3))
-        self.dir_hint = tk.Label(inner, text="手机端会把这个文件夹当作同步目标", bg=CARD,
-                                 fg=MUTED, font=(self.font, 8), anchor="w",
-                                 justify="left", wraplength=292)
-        self.dir_hint.pack(anchor="w", pady=(0, 9))
-
-        row = tk.Frame(inner, bg=CARD)
-        row.pack(fill="x")
-        GradientButton(row, "选择文件夹", command=self.pick_folder, width=126, height=34,
-                       bg=CARD, font=(self.font, 9, "bold")).pack(side="left")
-        GhostButton(row, "打开", command=self.open_root, width=64, height=34,
-                    bg=CARD, font=(self.font, 9)).pack(side="left", padx=(8, 0))
-        self._refresh_dir_label()
-
-        inner2 = self._card(parent, "手机文件夹 · 对端")
-        self.remote_label = tk.Label(inner2, text="连上手机后显示", bg=CARD, fg=TEXT,
-                                     font=(self.font, 9), wraplength=292,
-                                     justify="left", anchor="w")
-        self.remote_label.pack(anchor="w", pady=(7, 3))
-        self.remote_hint = tk.Label(inner2, text="手机上可以随时换一个文件夹", bg=CARD,
-                                    fg=MUTED, font=(self.font, 8), anchor="w",
-                                    justify="left", wraplength=292)
-        self.remote_hint.pack(anchor="w")
-
-    def _build_direction_card(self, parent) -> None:
-        inner = self._card(parent, "同步方向")
-        holder = tk.Frame(inner, bg=CARD)
-        holder.pack(fill="x", pady=(8, 0))
-
+        self.tab_buttons: dict[str, tk.Canvas] = {}
         specs = (
-            (MODE_PUSH, "电脑 → 手机", MODE_DESC[MODE_PUSH], "推荐"),
-            (MODE_PULL, "手机 → 电脑", MODE_DESC[MODE_PULL], ""),
-            (MODE_TWO, "双向同步", MODE_DESC[MODE_TWO], "稳"),
+            ("sync", "同步", "电脑 ↔ 手机 / 电脑"),
+            ("usb", "U盘模式", "离线摆渡"),
+            ("settings", "设置", "选项与外观"),
+            ("log", "运行日志", "传输明细"),
         )
-        for key, title, desc, badge in specs:
-            tile = DirectionTile(holder, key, title, desc, MODE_COLORS[key], badge,
-                                 bg=CARD, font_family=self.font, command=self.set_mode)
-            tile.pack(fill="x", pady=(0, 6))
+        for key, title, _desc in specs:
+            btn = tk.Canvas(body, height=42, bg=P.CARD, highlightthickness=0, bd=0,
+                            takefocus=0, cursor="hand2")
+            btn.pack(fill="x", pady=(0, 6))
+            btn._tab_key = key
+            btn.bind("<Configure>", lambda e, k=key: self._paint_tab(k))
+            btn.bind("<Enter>", lambda e, k=key: self._paint_tab(k, hover=True))
+            btn.bind("<Leave>", lambda e, k=key: self._paint_tab(k, hover=False))
+            btn.bind("<ButtonRelease-1>", lambda e, k=key: self._select_tab(k))
+            self.tab_buttons[key] = btn
+            self._paint_tab(key)
+
+        info = tk.Frame(body, bg=P.CARD2, highlightbackground=P.STROKE, highlightthickness=1)
+        info.pack(fill="x", pady=(10, 0))
+        info.columnconfigure(0, weight=1)
+        tk.Label(info, text="连接状态", bg=P.CARD2, fg=P.MUTED,
+                 font=(self.font, fs(8), "bold"), anchor="w").grid(row=0, column=0, sticky="w", padx=10, pady=(9, 2))
+        self.side_status = tk.Label(info, text="等待连接", bg=P.CARD2, fg=P.WARN,
+                                    font=(self.font, fs(9), "bold"), anchor="w", wraplength=126,
+                                    justify="left")
+        self.side_status.grid(row=1, column=0, sticky="w", padx=10, pady=(0, 6))
+        self.side_addr = tk.Label(info, text="", bg=P.CARD2, fg=P.SUB,
+                                  font=(self.font, fs(8)), anchor="w")
+        self.side_addr.grid(row=2, column=0, sticky="w", padx=10, pady=(0, 9))
+
+        tk.Frame(body, bg=P.CARD).pack(fill="x", expand=True)
+        self.btn_theme = GhostButton(body, "深色模式" if P.THEME == "light" else "浅色模式",
+                                     command=self._toggle_theme, height=34, bg=P.CARD,
+                                     fg=P.SUB, font=(self.font, fs(9)), color=P.STROKE, radius=10)
+        self.btn_theme.pack(fill="x", pady=(8, 8))
+        tk.Label(body, text="同一 WiFi 直连\nU盘插上即用 · 无需联网", bg=P.CARD,
+                 fg=P.MUTED, font=(self.font, fs(8)), justify="left", anchor="w").pack(fill="x")
+
+    def _paint_tab(self, key: str, hover: bool = False) -> None:
+        btn = self.tab_buttons.get(key)
+        if btn is None:
+            return
+        btn.delete("all")
+        w, h = max(40, btn.winfo_width()), max(20, btn.winfo_height())
+        selected = key == self.tab
+        if selected:
+            fill, fg = P.TINT, P.ACCENT
+        elif hover:
+            fill, fg = P.CARD2, P.TEXT
+        else:
+            fill, fg = P.CARD, P.SUB
+        _round_rect(btn, 0, 0, w - 1, h - 1, 10, fill=fill, outline="")
+        if selected:
+            _round_rect(btn, 0, 7, 4, h - 8, 2, fill=P.ACCENT, outline="")
+        label = {"sync": "同 步", "usb": "U盘模式",
+                 "settings": "设 置", "log": "运行日志"}[key]
+        btn.create_text(14, h // 2, text=label, fill=fg,
+                        font=(self.font, fs(10), "bold" if selected else "normal"), anchor="w")
+
+    def _select_tab(self, key: str) -> None:
+        if key not in TABS:
+            return
+        self.tab = key
+        for name, page in self.pages.items():
+            if name == key:
+                page.tkraise()
+            else:
+                pass
+        for name, btn in self.tab_buttons.items():
+            self._paint_tab(name)
+        if not self.running:
+            self._sync_labels()
+
+    # ------------------------------------------------------------ 同步页
+    def _build_sync_tab(self, page: tk.Frame) -> None:
+        page.grid_columnconfigure(0, weight=46)
+        page.grid_columnconfigure(1, weight=54)
+        page.grid_rowconfigure(1, weight=1)
+
+        # 顶部工具条
+        bar = Card(page, radius=12, pad=12)
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        row = tk.Frame(bar.body, bg=P.CARD)
+        row.pack(fill="x")
+        tk.Label(row, text="连接模式", bg=P.CARD, fg=P.SUB,
+                 font=(self.font, fs(9), "bold")).pack(side="left", padx=(0, 12))
+        self.conn_pills: dict[bool, Pill] = {}
+        for is_p2p, text in ((False, "电脑 ↔ 手机"), (True, "电脑互传")):
+            pill = Pill(row, text, color=P.ACCENT, font_family=self.font, size=fs(9),
+                        height=28)
+            pill.pack(side="left", padx=(0, 8))
+            pill.bind("<ButtonRelease-1>", lambda e, v=is_p2p: self._set_p2p(v))
+            pill.configure(cursor="hand2")
+            self.conn_pills[is_p2p] = pill
+        self._paint_conn_pills()
+
+        actions = tk.Frame(row, bg=P.CARD)
+        actions.pack(side="right")
+        self.btn_scan = GhostButton(actions, "扫描本网络", command=self.scan_lan,
+                                    width=104, height=30, bg=P.CARD, fg=P.ACCENT,
+                                    font=(self.font, fs(9)), color=P.STROKE, radius=9)
+        self.btn_scan.pack(side="left", padx=(0, 8))
+        GhostButton(actions, "打开文件夹", command=self.open_root, width=104, height=30,
+                    bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), color=P.STROKE,
+                    radius=9).pack(side="left")
+
+        # 左列
+        left = tk.Frame(page, bg=P.BG)
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        left.grid_columnconfigure(0, weight=1)
+
+        folder = Card(left, radius=12, pad=12)
+        folder.pack(fill="x", pady=(0, 8))
+        folder.section("本机文件夹", font=(self.font, fs(11), "bold"))
+        self.dir_label = tk.Label(folder.body, text="", bg=P.CARD, fg=P.TEXT,
+                                  font=(self.font, fs(10)), wraplength=340, justify="left", anchor="w")
+        self.dir_label.pack(anchor="w", pady=(0, 3))
+        self.dir_hint = tk.Label(folder.body, text="", bg=P.CARD, fg=P.MUTED,
+                                 font=(self.font, fs(8)), anchor="w")
+        self.dir_hint.pack(anchor="w", pady=(0, 10))
+        brow = tk.Frame(folder.body, bg=P.CARD)
+        brow.pack(fill="x")
+        GradientButton(brow, "选择文件夹", command=self.pick_folder, width=126, height=32,
+                       bg=P.CARD, font=(self.font, fs(9), "bold"), radius=9).pack(side="left")
+        GhostButton(brow, "打开", command=self.open_root, width=64, height=32,
+                    bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), color=P.STROKE,
+                    radius=9).pack(side="left", padx=(8, 0))
+
+        direction = Card(left, radius=12, pad=12)
+        direction.pack(fill="x", pady=(0, 8))
+        direction.section("同步方向", font=(self.font, fs(11), "bold"))
+        holder = tk.Frame(direction.body, bg=P.CARD)
+        holder.pack(fill="x")
+        self._tiles: dict[str, DirectionTile] = {}
+        for key in (MODE_PUSH, MODE_PULL, MODE_TWO):
+            tile = DirectionTile(holder, key, "", "", _mode_colors(key),
+                                 bg=P.CARD, font_family=self.font, command=self.set_mode)
+            tile.pack(fill="x", pady=(0, 4))
             self._tiles[key] = tile
         self._paint_mode()
 
-    def _build_options_card(self, parent) -> None:
-        inner = self._card(parent, "选项")
-        self.cb_delete = CheckBox(
-            inner, "删除对端多余的文件", value=bool(self.cfg.get("mirror_delete")),
-            bg=CARD, command=self._on_option, hint="镜像效果，只对单向同步生效",
-            font_family=self.font)
-        self.cb_delete.pack(fill="x", pady=(9, 8))
-        self.cb_hidden = CheckBox(
-            inner, "包含隐藏文件", value=bool(self.cfg.get("include_hidden")),
-            bg=CARD, command=self._on_option, hint="以 . 开头的文件和文件夹",
-            font_family=self.font)
-        self.cb_hidden.pack(fill="x", pady=(0, 8))
-
-        self.cb_wifi = CheckBox(
-            inner, "只从 WiFi 找设备", value=self.state.discover_mode == "wifi",
-            bg=CARD, command=self._on_discover_mode,
-            hint="网线和 WiFi 同时连着时勾上，广播只走无线网卡",
-            font_family=self.font)
+        opts = Card(left, radius=12, pad=12)
+        opts.pack(fill="x", pady=(0, 8))
+        opts.section("选项", font=(self.font, fs(11), "bold"))
+        self.cb_delete = CheckBox(opts.body, "删除对端多余的文件",
+                                  value=bool(self.cfg.get("mirror_delete")), bg=P.CARD,
+                                  command=self._on_option,
+                                  hint="镜像效果，只对单向同步生效",
+                                  font_family=self.font)
+        self.cb_delete.pack(fill="x", pady=(0, 4))
+        self.cb_hidden = CheckBox(opts.body, "包含隐藏文件",
+                                  value=bool(self.cfg.get("include_hidden")), bg=P.CARD,
+                                  command=self._on_option,
+                                  hint="以 . 开头的文件和文件夹",
+                                  font_family=self.font)
+        self.cb_hidden.pack(fill="x", pady=(0, 4))
+        self.cb_wifi = CheckBox(opts.body, "只从 WiFi 找设备",
+                                value=self.state.discover_mode == "wifi", bg=P.CARD,
+                                command=self._on_discover_mode,
+                                hint="网线和 WiFi 同时连着时勾上",
+                                font_family=self.font)
         self.cb_wifi.pack(fill="x")
 
-    def _build_buttons(self, parent) -> None:
-        row = tk.Frame(parent, bg=BG)
-        row.pack(fill="x", pady=(4, 2))
-        self.btn_preview = GhostButton(row, "预览差异", command=lambda: self.start_sync(True),
-                                       width=118, height=60, bg=BG, fg=SUB,
-                                       font=(self.font, 10), color=STROKE)
+        btn_row = tk.Frame(left, bg=P.BG)
+        btn_row.pack(fill="x", pady=(2, 0))
+        self.btn_preview = GhostButton(btn_row, "预览差异", command=lambda: self.start_sync(True),
+                                       width=108, height=44, bg=P.BG, fg=P.SUB,
+                                       font=(self.font, fs(10)), color=P.STROKE, radius=11)
         self.btn_preview.pack(side="left")
-        self.btn_sync = GradientButton(row, "立即同步", command=lambda: self.start_sync(False),
-                                       height=60, bg=BG, colors=MODE_COLORS[self.mode],
-                                       font=(self.font, 14, "bold"))
+        self.btn_sync = GradientButton(btn_row, "立即同步", command=lambda: self.start_sync(False),
+                                       height=44, bg=P.BG, colors=_mode_colors(self.mode),
+                                       font=(self.font, fs(13), "bold"), radius=11)
         self.btn_sync.pack(side="left", fill="x", expand=True, padx=(10, 0))
 
-    def _build_right(self, parent) -> None:
-        panel = tk.Frame(parent, bg=PANEL)
-        panel.pack(side="left", fill="both", expand=True, padx=(16, 0))
-        panel.grid_rowconfigure(2, weight=1)
-        panel.grid_columnconfigure(0, weight=1)
+        # 右列
+        right = tk.Frame(page, bg=P.BG)
+        right.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
+        right.grid_rowconfigure(1, weight=1)
+        right.grid_columnconfigure(0, weight=1)
 
-        head = tk.Frame(panel, bg=PANEL)
-        head.grid(row=0, column=0, sticky="ew", padx=16, pady=(13, 6))
-        head.grid_columnconfigure(2, weight=1)
-        tk.Label(head, text="手机", bg=PANEL, fg=TEXT,
-                 font=(self.font, 12, "bold")).grid(row=0, column=0, sticky="w")
-        self.peer_badge = tk.Label(head, text="0 台", bg=mix_bg(ACCENT, 0.16, PANEL),
-                                   fg=ACCENT, font=(self.font, 8, "bold"), padx=8, pady=2)
-        self.peer_badge.grid(row=0, column=1, sticky="w", padx=(9, 0))
-        self.btn_scan = GhostButton(head, "扫描本网络", command=self.scan_lan, width=96,
-                                    height=30, bg=PANEL, fg=ACCENT, font=(self.font, 8))
-        self.btn_scan.grid(row=0, column=3, sticky="e", padx=(0, 8))
-        GhostButton(head, "打开文件夹", command=self.open_root, width=96, height=30,
-                    bg=PANEL, fg=SUB, font=(self.font, 8)).grid(row=0, column=4, sticky="e")
+        peers_card = Card(right, radius=12, pad=14)
+        self.remote_card = peers_card
+        peers_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        phead = tk.Frame(peers_card.body, bg=P.CARD)
+        phead.pack(fill="x")
+        self.peer_title = tk.Label(phead, text="另一台电脑" if self.state.p2p_mode else "手机",
+                                   bg=P.CARD, fg=P.TEXT, font=(self.font, fs(11), "bold"))
+        self.peer_title.pack(side="left")
+        self.peer_badge = Pill(phead, "0 台", color=P.ACCENT, font_family=self.font, size=fs(8))
+        self.peer_badge.pack(side="left", padx=(10, 0))
+        peers_card.title_label = self.peer_title
+        self.peer_box = tk.Frame(peers_card.body, bg=P.CARD)
+        self.peer_box.pack(fill="x", pady=(9, 0))
+        self.remote_label = tk.Label(peers_card.body, text="", bg=P.CARD, fg=P.TEXT,
+                                     font=(self.font, fs(9)), anchor="w")
+        self.remote_label.pack(fill="x", pady=(6, 0))
+        self.remote_hint = tk.Label(peers_card.body, text="", bg=P.CARD, fg=P.MUTED,
+                                    font=(self.font, fs(8)), anchor="w")
+        self.remote_hint.pack(fill="x")
 
-        self.peer_box = tk.Frame(panel, bg=PANEL)
-        self.peer_box.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
+        self.plan_sync = PlanPanel(right, self.font, self.stop_sync)
+        self.plan_sync.card.grid(row=1, column=0, sticky="nsew")
+        self._refresh_dir_label()
 
-        mid = tk.Frame(panel, bg=PANEL)
-        mid.grid(row=2, column=0, sticky="nsew", padx=16)
-        mid.grid_rowconfigure(1, weight=1)
-        mid.grid_columnconfigure(0, weight=1)
+    # ------------------------------------------------------------ U盘页
+    def _build_usb_tab(self, page: tk.Frame) -> None:
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_columnconfigure(1, weight=1)
+        page.grid_rowconfigure(2, weight=1)
 
-        head2 = tk.Frame(mid, bg=PANEL)
-        head2.grid(row=0, column=0, sticky="ew", pady=(4, 7))
-        head2.grid_columnconfigure(2, weight=1)
-        tk.Label(head2, text="同步计划", bg=PANEL, fg=TEXT,
-                 font=(self.font, 12, "bold")).grid(row=0, column=0, sticky="w")
-        self.plan_badge = tk.Label(head2, text="待同步", bg=mix_bg(MINT, 0.14, PANEL),
-                                   fg=MINT, font=(self.font, 8, "bold"), padx=8, pady=2)
-        self.plan_badge.grid(row=0, column=1, sticky="w", padx=(9, 0))
+        top = Card(page, radius=12, pad=16)
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        top.section("U盘摆渡模式 · 不联网也能同步", font=(self.font, fs(12), "bold"))
+        tk.Label(
+            top.body,
+            text="把 SynSimplify.exe 放进高速U盘，在两台电脑上分别打开：先把一台电脑的文件「收进U盘」，"
+                 "拔插到另一台电脑再「取回本机」。走本机增量比对，只传变化的文件，修改时间原样保留。",
+            bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), justify="left", wraplength=780,
+            anchor="w").pack(anchor="w")
 
-        tree_holder = tk.Frame(mid, bg=PANEL)
-        tree_holder.grid(row=1, column=0, sticky="nsew")
-        tree_holder.grid_rowconfigure(0, weight=1)
-        tree_holder.grid_columnconfigure(0, weight=1)
+        # 左：U盘目录 + 本机目录
+        left = tk.Frame(page, bg=P.BG)
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        left.grid_columnconfigure(0, weight=1)
 
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("Sync.Treeview", background=PANEL, fieldbackground=PANEL,
-                        foreground=TEXT, borderwidth=0, rowheight=28,
-                        font=(self.font, 9))
-        style.configure("Sync.Treeview.Heading", background=CARD, foreground=SUB,
-                        borderwidth=0, relief="flat", font=(self.font, 8, "bold"),
-                        padding=(6, 8))
-        style.map("Sync.Treeview.Heading", background=[("active", CARD)],
-                  foreground=[("active", TEXT)])
-        style.map("Sync.Treeview", background=[("selected", mix_bg(ACCENT, 0.24, PANEL))],
-                  foreground=[("selected", TEXT)])
+        ucard = Card(left, radius=12, pad=16)
+        ucard.pack(fill="x", pady=(0, 10))
+        ucard.section("① U盘中转目录", font=(self.font, fs(11), "bold"))
+        drives = removable_drives()
+        if drives:
+            drow = tk.Frame(ucard.body, bg=P.CARD)
+            drow.pack(fill="x", pady=(0, 8))
+            tk.Label(drow, text="检测到U盘", bg=P.CARD, fg=P.MUTED,
+                     font=(self.font, fs(8))).pack(side="left", padx=(0, 8))
+            for drive in drives[:4]:
+                pill = Pill(drow, drive, color=P.ACCENT, font_family=self.font, size=fs(8),
+                            height=24)
+                pill.pack(side="left", padx=(0, 6))
+                pill.configure(cursor="hand2")
+                pill.bind("<ButtonRelease-1>",
+                          lambda e, d=drive: self.set_usb_dir(str(Path(d) / "SynSimplifyData")))
+        self.usb_dir_label = tk.Label(ucard.body, text="", bg=P.CARD, fg=P.TEXT,
+                                      font=(self.font, fs(10)), wraplength=380, justify="left",
+                                      anchor="w")
+        self.usb_dir_label.pack(anchor="w", pady=(2, 3))
+        tk.Label(ucard.body, text="U盘设置保存在 exe 旁边，换电脑自动沿用",
+                 bg=P.CARD, fg=P.MUTED, font=(self.font, fs(8)), anchor="w").pack(anchor="w", pady=(0, 10))
+        ubrow = tk.Frame(ucard.body, bg=P.CARD)
+        ubrow.pack(fill="x")
+        GradientButton(ubrow, "选择U盘目录", command=self.pick_usb_dir, width=122, height=32,
+                       bg=P.CARD, font=(self.font, fs(9), "bold"), radius=9).pack(side="left")
+        GhostButton(ubrow, "打开", command=self.open_usb_dir, width=64, height=32,
+                    bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), color=P.STROKE,
+                    radius=9).pack(side="left", padx=(8, 0))
+        GhostButton(ubrow, "自动识别", command=self.auto_usb_dir, width=88, height=32,
+                    bg=P.CARD, fg=P.ACCENT, font=(self.font, fs(9)), color=P.STROKE,
+                    radius=9).pack(side="left", padx=(8, 0))
 
+        lcard = Card(left, radius=12, pad=16)
+        lcard.pack(fill="x")
+        lcard.section("② 这台电脑的文件夹", font=(self.font, fs(11), "bold"))
+        self.usb_local_label = tk.Label(lcard.body, text="", bg=P.CARD, fg=P.TEXT,
+                                        font=(self.font, fs(10)), wraplength=380, justify="left",
+                                        anchor="w")
+        self.usb_local_label.pack(anchor="w", pady=(0, 3))
+        tk.Label(lcard.body, text="也就是要收进U盘 / 从U盘还原的目录",
+                 bg=P.CARD, fg=P.MUTED, font=(self.font, fs(8)), anchor="w").pack(anchor="w", pady=(0, 10))
+        lbrow = tk.Frame(lcard.body, bg=P.CARD)
+        lbrow.pack(fill="x")
+        GradientButton(lbrow, "选择文件夹", command=self.pick_folder, width=122, height=32,
+                       bg=P.CARD, font=(self.font, fs(9), "bold"), radius=9).pack(side="left")
+        GhostButton(lbrow, "打开", command=self.open_root, width=64, height=32,
+                    bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), color=P.STROKE,
+                    radius=9).pack(side="left", padx=(8, 0))
 
-        self.tree = ttk.Treeview(tree_holder, columns=("dir", "file", "size", "state"),
-                                 show="headings", style="Sync.Treeview",
-                                 selectmode="browse")
-        self.tree.heading("dir", text="方向")
-        self.tree.heading("file", text="文件")
-        self.tree.heading("size", text="大小")
-        self.tree.heading("state", text="状态")
-        self.tree.column("dir", width=104, minwidth=90, stretch=False, anchor="w")
-        self.tree.column("file", width=340, minwidth=180, stretch=True, anchor="w")
-        self.tree.column("size", width=88, minwidth=70, stretch=False, anchor="e")
-        self.tree.column("state", width=180, minwidth=120, stretch=False, anchor="w")
-        self.tree.grid(row=0, column=0, sticky="nsew")
+        # 右：方向 + 按钮
+        right = tk.Frame(page, bg=P.BG)
+        right.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
+        dcard = Card(right, radius=12, pad=16)
+        dcard.pack(fill="x")
+        dcard.section("③ 摆渡方向", font=(self.font, fs(11), "bold"))
+        dholder = tk.Frame(dcard.body, bg=P.CARD)
+        dholder.pack(fill="x")
+        self._usb_tiles: dict[str, DirectionTile] = {}
+        for key in (MODE_PUSH, MODE_PULL, MODE_TWO):
+            tile = DirectionTile(dholder, key, usb_mode_label(key), usb_mode_desc(key),
+                                 _mode_colors(key), bg=P.CARD, font_family=self.font,
+                                 command=self.set_usb_mode)
+            tile.pack(fill="x", pady=(0, 5))
+            self._usb_tiles[key] = tile
+        self._paint_usb_mode()
 
-        scroll = tk.Scrollbar(tree_holder, orient="vertical", command=self.tree.yview,
-                              bg=CARD2, troughcolor=PANEL, activebackground=STROKE,
-                              highlightthickness=0, bd=0, width=11,
-                              elementborderwidth=0, relief="flat")
-        scroll.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=scroll.set)
+        uopt = tk.Frame(dcard.body, bg=P.CARD)
+        uopt.pack(fill="x", pady=(10, 12))
+        self.cb_usb_mirror = CheckBox(uopt, "删除目标多余的文件",
+                                      value=bool(self.cfg.get("usb_mirror")), bg=P.CARD,
+                                      command=self._on_usb_option, font_family=self.font)
+        self.cb_usb_mirror.pack(side="left", padx=(0, 18))
+        self.cb_usb_hidden = CheckBox(uopt, "包含隐藏文件",
+                                      value=bool(self.cfg.get("include_hidden")), bg=P.CARD,
+                                      command=self._on_usb_option, font_family=self.font)
+        self.cb_usb_hidden.pack(side="left")
 
-        self.tree.tag_configure("push", foreground="#8FB4FF")
-        self.tree.tag_configure("pull", foreground="#54E3B4")
-        self.tree.tag_configure("del", foreground=ERR)
-        self.tree.tag_configure("same", foreground=MUTED)
-        self.tree.tag_configure("skip", foreground=WARN)
-        self.tree.tag_configure("done", foreground=SUB)
-        self.tree.tag_configure("fail", foreground=ERR)
-        self.tree.tag_configure("dir", foreground=SUB)
+        ubtn = tk.Frame(dcard.body, bg=P.CARD)
+        ubtn.pack(fill="x")
+        self.btn_usb_preview = GhostButton(ubtn, "预览差异", command=lambda: self.start_usb_sync(True),
+                                           width=108, height=46, bg=P.CARD, fg=P.SUB,
+                                           font=(self.font, fs(10)), color=P.STROKE, radius=11)
+        self.btn_usb_preview.pack(side="left")
+        self.btn_usb_sync = GradientButton(ubtn, "开始摆渡", command=lambda: self.start_usb_sync(False),
+                                           height=46, bg=P.CARD, colors=_mode_colors(self.usb_mode),
+                                           font=(self.font, fs(13), "bold"), radius=11)
+        self.btn_usb_sync.pack(side="left", fill="x", expand=True, padx=(10, 0))
+        self._refresh_usb_labels()
 
-        self._empty_hint = tk.Label(mid, text="选中手机和设备文件夹后，点左下角「立即同步」",
-                                    bg=PANEL, fg=MUTED, font=(self.font, 9))
-        self._empty_hint.place(relx=0.5, rely=0.56, anchor="center")
+        self.plan_usb = PlanPanel(page, self.font, self.stop_sync)
+        self.plan_usb.card.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
 
-        prog = tk.Frame(panel, bg=PANEL)
-        prog.grid(row=3, column=0, sticky="ew", padx=16, pady=(12, 14))
-        prog.grid_columnconfigure(0, weight=1)
+    # ------------------------------------------------------------ 设置页 / 日志页
+    def _build_settings_tab(self, page: tk.Frame) -> None:
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_columnconfigure(1, weight=1)
 
-        line = tk.Frame(prog, bg=PANEL)
-        line.grid(row=0, column=0, sticky="ew", pady=(0, 7))
-        line.grid_columnconfigure(0, weight=1)
-        self.file_label = tk.Label(line, text="尚未开始", bg=PANEL, fg=SUB,
-                                   font=(self.font, 9), anchor="w")
-        self.file_label.grid(row=0, column=0, sticky="w")
-        self.bytes_label = tk.Label(line, text="", bg=PANEL, fg=SUB,
-                                    font=(self.font, 9), anchor="e")
-        self.bytes_label.grid(row=0, column=1, sticky="e", padx=(10, 8))
-        self.btn_stop = GhostButton(line, "停止", command=self.stop_sync, width=60, height=26,
-                                    bg=PANEL, fg=ERR, font=(self.font, 8), color=blend(STROKE, ERR, 0.4))
-        self.btn_stop.grid(row=0, column=2, sticky="e")
-        self.btn_stop.grid_remove()
+        c1 = Card(page, radius=12, pad=16)
+        c1.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 12))
+        c1.section("连接与发现", font=(self.font, fs(11), "bold"))
+        self.cb_p2p = CheckBox(c1.body, "电脑互传模式", value=self.state.p2p_mode,
+                               bg=P.CARD, command=self._on_p2p_mode,
+                               hint="两台电脑之间直连，一端开启即可自动发现对方",
+                               font_family=self.font)
+        self.cb_p2p.pack(fill="x", pady=(0, 12))
+        self.cb_wifi2 = CheckBox(c1.body, "只从 WiFi 找设备",
+                                 value=self.state.discover_mode == "wifi", bg=P.CARD,
+                                 command=self._on_discover_mode,
+                                 hint="网线和 WiFi 同时连着时勾上，广播只走无线网卡",
+                                 font_family=self.font)
+        self.cb_wifi2.pack(fill="x", pady=(0, 14))
+        self.addr_info = tk.Label(c1.body, text="", bg=P.CARD, fg=P.SUB,
+                                  font=(self.font, fs(9)), justify="left", anchor="w")
+        self.addr_info.pack(fill="x", pady=(0, 10))
+        GhostButton(c1.body, "扫描本网络", command=self.scan_lan, width=116, height=32,
+                    bg=P.CARD, fg=P.ACCENT, font=(self.font, fs(9)), color=P.STROKE,
+                    radius=9).pack(anchor="w")
 
-        self.progress = ProgressBar(prog, height=10, bg=PANEL, colors=MODE_COLORS[self.mode])
-        self.progress.grid(row=1, column=0, sticky="ew")
+        c2 = Card(page, radius=12, pad=16)
+        c2.grid(row=0, column=1, sticky="nsew", padx=(8, 0), pady=(0, 12))
+        c2.section("同步选项", font=(self.font, fs(11), "bold"))
+        self.cb_delete2 = CheckBox(c2.body, "删除对端多余的文件",
+                                   value=bool(self.cfg.get("mirror_delete")), bg=P.CARD,
+                                   command=self._on_option,
+                                   hint="镜像效果，只对单向同步生效，慎用",
+                                   font_family=self.font)
+        self.cb_delete2.pack(fill="x", pady=(0, 12))
+        self.cb_hidden2 = CheckBox(c2.body, "包含隐藏文件",
+                                   value=bool(self.cfg.get("include_hidden")), bg=P.CARD,
+                                   command=self._on_option,
+                                   hint="以 . 开头的文件和文件夹",
+                                   font_family=self.font)
+        self.cb_hidden2.pack(fill="x", pady=(0, 14))
+        c2.section("外观", font=(self.font, fs(11), "bold"))
+        row = tk.Frame(c2.body, bg=P.CARD)
+        row.pack(fill="x")
+        self.btn_theme2 = GhostButton(row, "切换深色模式" if P.THEME == "light" else "切换浅色模式",
+                                      command=self._toggle_theme, width=140, height=32,
+                                      bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)),
+                                      color=P.STROKE, radius=9)
+        self.btn_theme2.pack(side="left")
 
-        stats = tk.Frame(prog, bg=PANEL)
-        stats.grid(row=2, column=0, sticky="ew", pady=(9, 0))
-        for i in range(4):
-            stats.grid_columnconfigure(i, weight=1)
-        self.stat_labels: dict[str, tk.Label] = {}
-        for i, (key, label, color) in enumerate((
-            ("up", "上行", ACCENT), ("down", "下行", MINT),
-            ("skip", "跳过", WARN), ("spend", "耗时", SUB),
-        )):
-            cell = tk.Frame(stats, bg=CARD2, highlightbackground=STROKE, highlightthickness=1)
-            cell.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0))
-            value = tk.Label(cell, text="—", bg=CARD2, fg=color,
-                             font=(self.font, 12, "bold"), anchor="w")
-            value.pack(fill="x", padx=10, pady=(7, 0))
-            tk.Label(cell, text=label, bg=CARD2, fg=MUTED, font=(self.font, 8),
-                     anchor="w").pack(fill="x", padx=10, pady=(0, 7))
-            self.stat_labels[key] = value
+        c3 = Card(page, radius=12, pad=16)
+        c3.grid(row=1, column=0, columnspan=2, sticky="ew")
+        c3.section("关于", font=(self.font, fs(11), "bold"))
+        tk.Label(
+            c3.body,
+            text=f"{APP_NAME} v{APP_VER} · 协议 v{PROTO_VER} · 发现端口 {DISCOVERY_PORT} / HTTP {self.port}\n"
+                 f"程序目录：{app_dir()}\n"
+                 "U盘摆渡完全在本机进行，不启服务、不占端口；设置可随U盘便携保存。",
+            bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), justify="left", anchor="w").pack(anchor="w")
 
-    # ------------------------------------------------------------ 状态
-    def set_footer(self, text: str) -> None:
-        try:
-            self.footer_label.configure(text=text)
-        except Exception:
-            pass
+    def _build_log_tab(self, page: tk.Frame) -> None:
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(0, weight=1)
+        card = Card(page, radius=12, pad=16)
+        card.grid(row=0, column=0, sticky="nsew")
+        head = tk.Frame(card.body, bg=P.CARD)
+        head.pack(fill="x")
+        card.section("运行日志", font=(self.font, fs(11), "bold"))
+        GhostButton(head, "清空", command=self.clear_log, width=64, height=28,
+                    bg=P.CARD, fg=P.SUB, font=(self.font, fs(8)), color=P.STROKE,
+                    radius=8).pack(side="right")
+        self.log_text = tk.Text(card.body, bg=P.CARD2, fg=P.TEXT, relief="flat",
+                                highlightthickness=1, highlightbackground=P.STROKE,
+                                font=(self.font, fs(9)), wrap="word", height=24)
+        self.log_text.pack(fill="both", expand=True)
+        self.log_text.configure(state="disabled")
+        for line in self._logs:
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", line + "\n")
+            self.log_text.configure(state="disabled")
+        self.log_text.see("end")
 
+    # ------------------------------------------------------------ 主题与选项卡
+    def _toggle_theme(self) -> None:
+        name = toggle_theme()
+        update_config(theme=name)
+        self._rebuilding = True
+        self._build()
+        self._dark_titlebar()
+        self._select_tab(self.tab)
+        self._rebuilding = False
+        self._sync_labels()
+        self._refresh_peers()
+        self._paint_conn_pills()
+        self._paint_mode()
+        self._paint_usb_mode()
+        self.set_footer("已切换到" + ("深色" if name == "dark" else "浅色") + "模式")
+
+    def _refresh_addr(self) -> None:
+        text = f"{local_ip()}:{self.port}"
+        if hasattr(self, "addr_btn"):
+            self.addr_btn.set_text(text)
+        if hasattr(self, "side_addr"):
+            self.side_addr.configure(text=text)
+        if hasattr(self, "addr_info"):
+            self.addr_info.configure(
+                text=f"服务地址：{text}（点右上角地址可复制）\n发现端口：UDP {DISCOVERY_PORT} · 协议 v{PROTO_VER}")
+
+    def _sync_labels(self) -> None:
+        p2p = self.state.p2p_mode
+        self.subtitle_label.configure(
+            text="同一 WiFi · 电脑互传" if p2p else "同一 WiFi · 电脑 ↔ 手机 / U盘摆渡")
+        self._paint_conn_pills()
+        self.peer_title.configure(text="另一台电脑" if p2p else "手机")
+        self.remote_card.title_label.configure(
+            text="对方电脑文件夹" if p2p else "手机文件夹 · 对端")
+        self._refresh_dir_label()
+        self.plan_sync.empty_hint.configure(
+            text=("选中另一台电脑和文件夹后，点「立即同步」" if p2p
+                  else "选中手机和设备文件夹后，点「立即同步」"))
+        for key, tile in self._tiles.items():
+            badge = "稳" if key == MODE_TWO else ("" if p2p else
+                    ("推荐" if key == MODE_PUSH else ""))
+            tile.set_labels(mode_label(key, p2p), mode_desc(key, p2p), badge)
+        self._paint_mode()
+
+    def _paint_conn_pills(self) -> None:
+        for is_p2p, pill in self.conn_pills.items():
+            pill.set(solid=(is_p2p == self.state.p2p_mode))
+
+    def _refresh_usb_labels(self) -> None:
+        self.usb_dir_label.configure(text=short_path(self.usb_dir, 52) if self.usb_dir
+                                     else "还没选U盘目录")
+        self.usb_local_label.configure(text=short_path(str(self.state.get_root()), 52))
+        self._paint_usb_mode()
+
+    def _paint_usb_mode(self) -> None:
+        for key, tile in self._usb_tiles.items():
+            tile.set_selected(key == self.usb_mode)
+        if hasattr(self, "btn_usb_sync"):
+            self.btn_usb_sync.set_colors(_mode_colors(self.usb_mode))
+
+    def _paint_mode(self) -> None:
+        for key, tile in self._tiles.items():
+            tile.set_selected(key == self.mode)
+        if hasattr(self, "btn_sync"):
+            self.btn_sync.set_colors(_mode_colors(self.mode))
+        if hasattr(self, "plan_sync"):
+            self.plan_sync.progress.set_colors(_mode_colors(self.mode))
+
+    # ------------------------------------------------------------ 文件夹与选项
     def _refresh_dir_label(self) -> None:
         path = str(self.state.get_root())
-        self.dir_label.configure(text=short_path(path, 40))
+        self.dir_label.configure(text=short_path(path, 48))
         try:
             is_default = Path(path).resolve() == default_root().resolve()
         except OSError:
             is_default = False
-        self.dir_hint.configure(text="默认文件夹 · 手机端会同步到这里" if is_default
+        default_hint = ("默认文件夹 · 对方电脑会同步到这里" if self.state.p2p_mode
+                        else "默认文件夹 · 手机端会同步到这里")
+        self.dir_hint.configure(text=default_hint if is_default
                                 else "自定义文件夹 · 可随时切换")
+        if hasattr(self, "usb_local_label"):
+            self.usb_local_label.configure(text=short_path(path, 52))
 
     def pick_folder(self) -> None:
         chosen = filedialog.askdirectory(initialdir=str(self.state.get_root()),
@@ -570,8 +917,35 @@ class HostApp:
             self.set_footer(f"本机文件夹已切换：{chosen}")
 
     def open_root(self) -> None:
+        self._open_path(str(self.state.get_root()))
+
+    def pick_usb_dir(self) -> None:
+        initial = self.usb_dir or (removable_drives()[0] if removable_drives() else str(app_dir()))
+        chosen = filedialog.askdirectory(initialdir=initial, title="选择U盘上的中转文件夹")
+        if chosen:
+            self.set_usb_dir(chosen)
+
+    def open_usb_dir(self) -> None:
+        if self.usb_dir:
+            self._open_path(self.usb_dir)
+        else:
+            self.set_footer("还没选U盘中转目录")
+
+    def set_usb_dir(self, path: str) -> None:
+        self.usb_dir = path
+        self._refresh_usb_labels()
+        update_config(usb_dir=path)
+        self.set_footer(f"U盘中转目录：{path}")
+
+    def auto_usb_dir(self) -> None:
+        found = default_usb_dir()
+        if found:
+            self.set_usb_dir(found)
+        else:
+            self.set_footer("没自动识别到U盘，请手动点「选择U盘目录」")
+
+    def _open_path(self, path: str) -> None:
         try:
-            path = str(self.state.get_root())
             if sys.platform == "win32":
                 os.startfile(path)  # noqa: S606
             elif sys.platform == "darwin":
@@ -584,37 +958,70 @@ class HostApp:
     def copy_address(self) -> None:
         try:
             self.root.clipboard_clear()
-            self.root.clipboard_append(self.addr_label.cget("text"))
+            self.root.clipboard_append(self.addr_btn.cget("text"))
             self.set_footer("地址已复制，可在手机端「手动连接」里粘贴")
         except Exception:
             pass
 
-    # ------------------------------------------------------------ 交互
     def set_mode(self, key: str) -> None:
         if key not in MODE_COLORS:
             return
         self.mode = key
         self._paint_mode()
-        self.progress.set_colors(MODE_COLORS[key])
+        p2p = self.state.p2p_mode
+        self.set_footer(f"{mode_label(key, p2p)}：{mode_desc(key, p2p)}")
         update_config(mode=key)
-        self.set_footer(f"{mode_label(key)}：{MODE_DESC[key]}")
 
-    def _paint_mode(self) -> None:
-        for key, tile in self._tiles.items():
-            tile.set_selected(key == self.mode)
-        if hasattr(self, "btn_sync"):
-            self.btn_sync.set_colors(MODE_COLORS[self.mode])
+    def set_usb_mode(self, key: str) -> None:
+        if key not in MODE_COLORS:
+            return
+        self.usb_mode = key
+        self._paint_usb_mode()
+        self.set_footer(f"{usb_mode_label(key)}：{usb_mode_desc(key)}")
+        update_config(usb_mode=key)
 
     def _on_option(self, _value: bool) -> None:
-        update_config(mirror_delete=self.cb_delete.value,
-                      include_hidden=self.cb_hidden.value)
+        mirror, hidden = self.cb_delete.value, self.cb_hidden.value
+        self.cb_delete2.set_value(mirror)
+        self.cb_hidden2.set_value(hidden)
+        self.cb_usb_hidden.set_value(hidden)
+        update_config(mirror_delete=mirror, include_hidden=hidden)
         self.set_footer("选项已保存")
+
+    def _on_usb_option(self, _value: bool) -> None:
+        hidden = self.cb_usb_hidden.value
+        self.cb_hidden.set_value(hidden)
+        self.cb_hidden2.set_value(hidden)
+        update_config(usb_mirror=self.cb_usb_mirror.value, include_hidden=hidden)
+        self.set_footer("U盘摆渡选项已保存")
 
     def _on_discover_mode(self, value: bool) -> None:
         self.state.discover_mode = "wifi" if value else "auto"
+        self.cb_wifi.set_value(value)
+        self.cb_wifi2.set_value(value)
         update_config(discover_mode=self.state.discover_mode)
         self.set_footer("找设备方式：只从 WiFi 网卡广播" if value
                         else "找设备方式：所有网卡都广播")
+
+    def _set_p2p(self, value: bool) -> None:
+        if self.state.p2p_mode == bool(value):
+            return
+        self.cb_p2p.set_value(value)
+        self._on_p2p_mode(value)
+
+    def _on_p2p_mode(self, value: bool) -> None:
+        """切换电脑互传：清掉旧候选，立刻按新角色重新发现。"""
+        self.state.p2p_mode = bool(value)
+        update_config(p2p_mode=self.state.p2p_mode, peer_id="")
+        self.selected_peer_id = ""
+        self.state.peers.clear()
+        self.peers = []
+        self._peer_sig = None
+        self._last_status = ""
+        self._sync_labels()
+        self._render_peers(force=True)
+        self.set_footer("电脑互传已开启：另一台电脑也打开并开启后会自动互相发现"
+                        if value else "已切回电脑 ↔ 手机同步")
 
     def current_peer(self) -> dict | None:
         for peer in self.peers:
@@ -632,7 +1039,10 @@ class HostApp:
 
     def scan_lan(self) -> None:
         """广播被路由器 / 防火墙拦掉时，直接扫网段上的 37131 端口找手机。"""
-        if getattr(self, "_scanning", False):
+        if self.state.p2p_mode:
+            self.set_footer("电脑互传不用扫描：两台电脑都开启后会自动发现对方")
+            return
+        if self._scanning:
             return
         self._scanning = True
         self.btn_scan.set_enabled(False)
@@ -649,16 +1059,14 @@ class HostApp:
                 self._scanning = False
             for hit in hits:
                 self.state.note_peer(hit["ip"], {
-                    "name": hit["name"],
-                    "id": hit["id"],
-                    "port": hit["port"],
-                    "root": hit.get("root", ""),
+                    "name": hit["name"], "id": hit["id"],
+                    "port": hit["port"], "root": hit.get("root", ""),
                 })
             self.state.events.put(("scan", {"count": len(hits)}))
 
         threading.Thread(target=work, daemon=True).start()
 
-    # ------------------------------------------------------------ 手机列表
+    # ------------------------------------------------------------ 设备列表
     def _refresh_peers(self) -> None:
         peers = self.state.peers_online()
         self.peers = peers
@@ -666,7 +1074,7 @@ class HostApp:
         if sig != self._peer_sig:
             self._peer_sig = sig
             self._render_peers()
-        self.peer_badge.configure(text=f"{len(peers)} 台")
+        self.peer_badge.set(text=f"{len(peers)} 台")
 
         known = {p["id"] for p in peers}
         if peers and (not self.selected_peer_id or (
@@ -676,33 +1084,33 @@ class HostApp:
             self._render_peers(force=True)
 
         online = bool(peers)
-        name = ""
-        if len(peers) == 1:
-            name = peers[0]["name"]
-        text = f"已连接 · {name}" if name else (f"已连接 · {len(peers)} 台手机" if peers else "等待手机连接")
+        noun = "另一台电脑" if self.state.p2p_mode else "手机"
+        name = peers[0]["name"] if len(peers) == 1 else ""
+        text = f"已连接 · {name}" if name else (
+            f"已连接 · {len(peers)} 台{noun}" if peers else f"等待{noun}连接")
         if text != self._last_status:
             self._last_status = text
-            self.status_label.configure(text=text, fg=OK if online else WARN)
-            self.status_dot.delete("all")
-            dot(self.status_dot, 5, 5, OK if online else WARN)
+            self.status_pill.set(text=text, color=P.OK if online else P.WARN)
+            if hasattr(self, "side_status"):
+                self.side_status.configure(text=text, fg=P.OK if online else P.WARN)
 
         peer = self.current_peer()
         if peer:
             root = peer.get("root") or ""
-            self.remote_label.configure(text=short_path(root, 36) if root else "手机上还没选文件夹")
+            self.remote_label.configure(
+                text=short_path(root, 42) if root else f"{noun}上还没选文件夹")
             self.remote_hint.configure(text=f"{peer['name']} · {peer['ip']}:{peer['port']}")
         elif peers:
-            self.remote_label.configure(text="上面选一台手机")
-            self.remote_hint.configure(text="有多台手机时，点一台作为同步对象")
+            self.remote_label.configure(text=f"上面选一台{noun}")
+            self.remote_hint.configure(text=f"有多台{noun}时，点一台作为同步对象")
         else:
-            self.remote_label.configure(text="连上手机后显示")
-            self.remote_hint.configure(text="手机上可以随时换一个文件夹")
+            self.remote_label.configure(text=f"连上{noun}后显示")
+            self.remote_hint.configure(text=f"{noun}上可以随时换一个文件夹")
 
         if not peers:
             self._nudge_footer()
 
     def _nudge_footer(self) -> None:
-        """没连上时给出能定位问题的提示，而不是干等着。"""
         ip = self.state.last_discover_ip
         fresh = bool(ip) and (time.time() - self.state.last_discover_at) < 8
         if fresh:
@@ -722,54 +1130,47 @@ class HostApp:
             child.destroy()
 
         if not self.peers:
-            tk.Label(self.peer_box, text="等待手机连接…  同一 WiFi 打开 SynSimplify App",
-                     bg=PANEL, fg=MUTED, font=(self.font, 9), anchor="w").pack(
-                fill="x", padx=6, pady=6)
+            hint = ("等待另一台电脑…  两边都打开 SynSimplify 并开启「电脑互传模式」"
+                    if self.state.p2p_mode
+                    else "等待手机连接…  同一 WiFi 打开 SynSimplify App")
+            tk.Label(self.peer_box, text=hint, bg=P.CARD, fg=P.MUTED,
+                     font=(self.font, fs(9)), anchor="w").pack(fill="x", padx=4, pady=8)
             return
 
         for peer in self.peers[:4]:
             selected = peer["id"] == self.selected_peer_id
-            bg = mix_bg(ACCENT, 0.15, CARD2) if selected else CARD2
-            border = blend(STROKE, ACCENT, 0.55) if selected else STROKE
+            bg = P.TINT if selected else P.CARD2
+            border = P.ACCENT if selected else P.STROKE
             row = tk.Frame(self.peer_box, bg=bg, highlightbackground=border,
                            highlightthickness=1, cursor="hand2")
-            row.pack(fill="x", pady=(0, 4))
+            row.pack(fill="x", pady=(0, 5))
 
-            avatar = Avatar(row, peer["name"], peer.get("hue") or 210, 30, bg)
-            avatar.pack(side="left", padx=(8, 9), pady=7)
+            avatar = Avatar(row, peer["name"], peer.get("hue") or 185, 32, bg)
+            avatar.pack(side="left", padx=(9, 10), pady=6)
 
             col = tk.Frame(row, bg=bg)
-            col.pack(side="left", fill="x", expand=True, pady=6)
-            name = tk.Label(col, text=peer["name"], bg=bg, fg=TEXT,
-                            font=(self.font, 9, "bold"), anchor="w")
-            name.pack(fill="x")
-            sub = tk.Label(col, text=f"{peer['ip']}:{peer['port']} · {short_path(peer.get('root', '') or '未选文件夹', 30)}",
-                           bg=bg, fg=MUTED, font=(self.font, 8), anchor="w")
-            sub.pack(fill="x")
+            col.pack(side="left", fill="x", expand=True, pady=5)
+            tk.Label(col, text=peer["name"], bg=bg, fg=P.TEXT,
+                     font=(self.font, fs(9), "bold"), anchor="w").pack(fill="x")
+            sub = f"{peer['ip']}:{peer['port']} · {short_path(peer.get('root', '') or '未选文件夹', 32)}"
+            tk.Label(col, text=sub, bg=bg, fg=P.MUTED,
+                     font=(self.font, fs(8)), anchor="w").pack(fill="x")
 
-            state_text = "同步对象" if selected else "选这台"
-            tag = tk.Label(row, text=state_text, bg=bg, fg=ACCENT if selected else SUB,
-                           font=(self.font, 8, "bold" if selected else "normal"))
-            tag.pack(side="right", padx=10)
+            tk.Label(row, text="同步对象" if selected else "选这台", bg=bg,
+                     fg=P.ACCENT if selected else P.SUB,
+                     font=(self.font, fs(8), "bold" if selected else "normal")).pack(side="right", padx=12)
 
             pid = peer["id"]
-            for widget in (row, avatar, col, name, sub, tag):
+            for widget in (row, avatar, col):
                 widget.bind("<Button-1>", lambda e, v=pid: self.select_peer(v))
+            for child in col.winfo_children():
+                child.bind("<Button-1>", lambda e, v=pid: self.select_peer(v))
 
-    # ------------------------------------------------------------ 同步
-    def start_sync(self, dry: bool = False) -> None:
-        if self.running:
-            return
-        peer = self.current_peer()
-        if peer is None:
-            self.set_footer("先等手机连上，或在上方选中一台手机")
-            return
-        if not peer.get("port"):
-            self.set_footer("这台手机没有报告同步端口，请把 App 重新打开一次")
-            return
-
+    # ------------------------------------------------------------ 同步启动
+    def _reset_run_state(self, panel: PlanPanel) -> None:
         self.running = True
-        self.dry_run = dry
+        self.dry_run = False
+        self.run_panel = panel
         self.counts = {"up": 0, "down": 0, "skip": 0, "fail": 0}
         self.plan_iids.clear()
         self.total_bytes = 0
@@ -778,22 +1179,38 @@ class HostApp:
         self.cur_done = 0
         self.cur_total = 0
         self._started_at = time.perf_counter()
-        self._clear_tree()
-        self._empty_hint.place_forget()
-        self.progress.set_value(0)
-        self.file_label.configure(text="正在读取手机文件列表…")
-        self.bytes_label.configure(text="")
+        self._clear_tree(panel)
+        panel.empty_hint.place_forget()
+        panel.progress.set_value(0)
+        panel.file_label.configure(text="正在扫描文件夹…")
+        panel.bytes_label.configure(text="")
+        panel.btn_stop.grid()
+        panel.badge.set(text="准备中", color=P.WARN)
         for key in ("up", "down", "skip", "spend"):
-            self.stat_labels[key].configure(text="—")
+            panel.stat_labels[key].configure(text="—")
+        self.state.reset_sync(self.usb_mode if panel is self.plan_usb else self.mode)
+        self.state.cancel.clear()
 
+    def start_sync(self, dry: bool = False) -> None:
+        if self.running:
+            return
+        noun = "另一台电脑" if self.state.p2p_mode else "手机"
+        peer = self.current_peer()
+        if peer is None:
+            self.set_footer(f"先等{noun}连上，或在设备列表里选中一台{noun}")
+            return
+        if not peer.get("port"):
+            self.set_footer(f"这台{noun}没有报告同步端口，请把程序重新打开一次")
+            return
+
+        self._reset_run_state(self.plan_sync)
+        self.dry_run = dry
+        self.plan_sync.file_label.configure(
+            text="正在读取对方电脑文件列表…" if self.state.p2p_mode
+                 else "正在读取手机文件列表…")
         self.btn_sync.set_enabled(False)
         self.btn_sync.set_text("预览中…" if dry else "同步中…")
-        self.btn_preview.set_enabled(False) if hasattr(self.btn_preview, "set_enabled") else None
-        self.btn_stop.grid()
-        self.plan_badge.configure(text="准备中", fg=WARN, bg=mix_bg(WARN, 0.14, PANEL))
-
-        self.state.reset_sync(self.mode)
-        self.state.cancel.clear()
+        self.btn_preview.set_enabled(False)
 
         client = PeerClient(peer["ip"], peer["port"])
         client.device_name = self.state.name or socket.gethostname()
@@ -815,52 +1232,108 @@ class HostApp:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def start_usb_sync(self, dry: bool = False) -> None:
+        if self.running:
+            return
+        if not self.usb_dir:
+            self.set_footer("先选一个U盘中转目录")
+            return
+        if not self.usb_mode:
+            return
+        local_root = self.state.get_root()
+        self._reset_run_state(self.plan_usb)
+        self.dry_run = dry
+        self.plan_sync_badge_init()
+        self.btn_usb_sync.set_enabled(False)
+        self.btn_usb_sync.set_text("预览中…" if dry else "摆渡中…")
+        self.btn_usb_preview.set_enabled(False)
+        self.set_footer("U盘摆渡不需要网络，正在比对本机与U盘…")
+
+        def work() -> None:
+            try:
+                run_usb_sync(local_root, self.usb_dir, self.usb_mode,
+                             mirror_delete=self.cb_usb_mirror.value,
+                             include_hidden=self.cb_usb_hidden.value,
+                             on_event=lambda kind, payload: self.state.events.put((kind, payload)),
+                             cancel=self.state.cancel, dry_run=dry)
+            except Exception as exc:  # noqa: BLE001
+                self.state.events.put(("fatal", {"text": f"{type(exc).__name__}: {exc}"}))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def plan_sync_badge_init(self) -> None:
+        text = {
+            MODE_PUSH: "本机 → U盘",
+            MODE_PULL: "U盘 → 本机",
+            MODE_TWO: "双向合并",
+        }.get(self.usb_mode, "U盘摆渡")
+        self.plan_usb.file_label.configure(text=f"{text} · 正在扫描…")
+
     def stop_sync(self) -> None:
         if self.running:
             self.state.cancel.set()
             self.set_footer("正在停止…")
 
-    def _clear_tree(self) -> None:
-        for iid in self.tree.get_children():
-            self.tree.delete(iid)
+    def _clear_tree(self, panel: PlanPanel) -> None:
+        for iid in panel.tree.get_children():
+            panel.tree.delete(iid)
 
     def _reset_buttons(self) -> None:
         self.running = False
-        self.btn_sync.set_enabled(True)
-        self.btn_sync.set_text("立即同步")
-        self.btn_sync.set_colors(MODE_COLORS[self.mode])
-        if hasattr(self.btn_preview, "set_enabled"):
+        self.run_panel = None
+        if hasattr(self, "btn_sync"):
+            self.btn_sync.set_enabled(True)
+            self.btn_sync.set_text("立即同步")
+            self.btn_sync.set_colors(_mode_colors(self.mode))
             self.btn_preview.set_enabled(True)
-        self.btn_stop.grid_remove()
+        if hasattr(self, "btn_usb_sync"):
+            self.btn_usb_sync.set_enabled(True)
+            self.btn_usb_sync.set_text("开始摆渡")
+            self.btn_usb_sync.set_colors(_mode_colors(self.usb_mode))
+            self.btn_usb_preview.set_enabled(True)
+        if hasattr(self, "plan_sync"):
+            self.plan_sync.btn_stop.grid_remove()
+        if hasattr(self, "plan_usb"):
+            self.plan_usb.btn_stop.grid_remove()
 
     # ------------------------------------------------------------ 事件
-    def _on_op_row(self, op: dict, index: int) -> str:
-        kind = op["op"]
-        label, tag = {
-            "push": ("↓ 到手机", "push"),
-            "pull": ("↑ 到电脑", "pull"),
+    def _op_labels(self, p2p: bool | None = None, usb: bool = False) -> dict:
+        if usb:
+            return {
+                "push": ("→ U盘", "push"), "pull": ("→ 本机", "pull"),
+                "del_remote": ("删U盘", "del"), "del_local": ("删本机", "del"),
+                "mkdir_remote": ("目录", "dir"), "mkdir_local": ("目录", "dir"),
+                "skip": ("跳过", "skip"), "same": ("已相同", "same"),
+            }
+        if p2p is None:
+            p2p = self.state.p2p_mode
+        return {
+            "push": ("↑ 到对方" if p2p else "↓ 到手机", "push"),
+            "pull": ("↓ 到本机" if p2p else "↑ 到电脑", "pull"),
+            "del_remote": (("删除对方" if p2p else "删除手机"), "del"),
+            "del_local": (("删除本机" if p2p else "删除电脑"), "del"),
             "mkdir_remote": ("目录", "dir"),
             "mkdir_local": ("目录", "dir"),
-            "del_remote": ("删除手机", "del"),
-            "del_local": ("删除电脑", "del"),
             "skip": ("跳过", "skip"),
             "same": ("已相同", "same"),
-        }.get(kind, (kind, "same"))
-        state_text = op.get("why", "")
-        if kind in ("push", "pull"):
-            state_text = "待传输"
+        }
+
+    def _on_op_row(self, op: dict, index: int, panel: PlanPanel, p2p: bool | None) -> str:
+        kind = op["op"]
+        label, tag = self._op_labels(p2p, self._usb_running).get(kind, (kind, "same"))
+        state_text = "待传输" if kind in ("push", "pull") else op.get("why", "")
         size = human_size(op.get("s", 0)) if kind in ("push", "pull") else ""
         iid = str(index)
-        self.tree.insert("", "end", iid=iid,
-                         values=(label, op.get("p", ""), size, state_text), tags=(tag,))
+        panel.tree.insert("", "end", iid=iid,
+                          values=(label, op.get("p", ""), size, state_text), tags=(tag,))
         return iid
 
     def _handle_event(self, kind: str, payload: dict) -> None:
+        panel = self.run_panel or (self.plan_usb if self.tab == "usb" else self.plan_sync)
         if kind == "phase":
-            self.file_label.configure(text=short_path(payload.get("text", ""), 60))
-        elif kind == "warn":
-            self.set_footer(payload.get("text", ""))
-        elif kind == "info":
+            panel.file_label.configure(text=short_path(payload.get("text", ""), 60))
+            self._append_log("· " + payload.get("text", ""))
+        elif kind in ("warn", "info"):
             self.set_footer(payload.get("text", ""))
         elif kind == "scan":
             self.btn_scan.set_text("扫描本网络")
@@ -870,72 +1343,76 @@ class HostApp:
             self.set_footer(f"扫描完成：找到 {count} 台手机" if count else
                             "没扫到手机：确认手机也连着同一个路由器，或换个网段再试")
         elif kind == "peer":
-            self.remote_label.configure(text=short_path(payload.get("root", ""), 36))
+            self.remote_label.configure(text=short_path(payload.get("root", ""), 42))
         elif kind == "plan":
-            self._apply_plan(payload.get("ops", []))
+            self._apply_plan(payload.get("ops", []), panel)
         elif kind == "op_start":
-            self._apply_op_start(payload)
+            self._apply_op_start(payload, panel)
         elif kind == "op_progress":
-            self._apply_op_progress(payload)
+            self._apply_op_progress(payload, panel)
         elif kind == "op_done":
-            self._apply_op_done(payload)
+            self._apply_op_done(payload, panel)
         elif kind == "op_fail":
-            self._apply_op_fail(payload)
+            self._apply_op_fail(payload, panel)
         elif kind == "finish":
-            self._apply_finish(payload)
+            self._apply_finish(payload, panel)
         elif kind == "fatal":
             self.set_footer(f"同步失败：{payload.get('text', '')}")
+            self._append_log("× 同步失败：" + payload.get("text", ""))
             self._reset_buttons()
             self.state.set_status("error")
         elif kind == "root":
             self._refresh_dir_label()
 
-    def _apply_plan(self, ops: list[dict]) -> None:
-        self._clear_tree()
+    def _apply_plan(self, ops: list[dict], panel: PlanPanel) -> None:
+        self._clear_tree(panel)
         self.plan_iids.clear()
         self.done_bytes = 0
         self.total_bytes = sum(op.get("s", 0) for op in ops if op["op"] in ("push", "pull"))
         moved = [op for op in ops if op["op"] in ("push", "pull")]
         visible = [op for op in ops if op["op"] != "same"]
+        p2p = self.state.p2p_mode
         for index, op in enumerate(visible[:MAX_ROWS]):
-            iid = self._on_op_row(op, index)
+            iid = self._on_op_row(op, index, panel, p2p)
             self.plan_iids[op["p"]] = iid
         todo = len([o for o in ops if o["op"] not in ("same", "skip")])
-        self.plan_badge.configure(
-            text=f"{todo} 项 · {human_size(self.total_bytes)}" if todo else "无需同步",
-            fg=MINT if todo else OK, bg=mix_bg(MINT if todo else OK, 0.14, PANEL))
-        self.file_label.configure(
+        panel.badge.set(text=(f"{todo} 项 · {human_size(self.total_bytes)}" if todo else "无需同步"),
+                        color=P.MINT if todo else P.OK)
+        panel.file_label.configure(
             text=f"计划：{len(moved)} 个文件 · {human_size(self.total_bytes)} · "
                  f"跳过 {len(ops) - len(moved)}")
         if self.dry_run:
             self.set_footer("这是预览，没有动任何文件；确认后点「立即同步」")
         if visible:
-            self._empty_hint.place_forget()
-            self.tree.see("0")
+            panel.empty_hint.place_forget()
+            panel.tree.see("0")
         else:
-            self._empty_hint.configure(text="两边完全一致，没有需要同步的文件")
-            self._empty_hint.place(relx=0.5, rely=0.56, anchor="center")
+            panel.empty_hint.configure(text="两边完全一致，没有需要同步的文件")
+            panel.empty_hint.place(relx=0.5, rely=0.52, anchor="center")
 
-    def _apply_op_start(self, op: dict) -> None:
+    @property
+    def _usb_running(self) -> bool:
+        return self.running and self.run_panel is self.plan_usb
+
+    def _apply_op_start(self, op: dict, panel: PlanPanel) -> None:
         iid = self.plan_iids.get(op.get("p", ""))
         if iid is None:
             return
         kind = op["op"]
-        label = {"push": "↓ 到手机", "pull": "↑ 到电脑",
-                 "del_remote": "删除手机", "del_local": "删除电脑",
-                 "mkdir_remote": "目录", "mkdir_local": "目录"}.get(kind, kind)
+        labels = self._op_labels(self.state.p2p_mode, self._usb_running)
+        label = labels.get(kind, (kind, "same"))[0]
         size = human_size(op.get("s", 0)) if kind in ("push", "pull") else ""
-        self.tree.item(iid, values=(label, op.get("p", ""), size, "传输中 0%"))
+        panel.tree.item(iid, values=(label, op.get("p", ""), size, "传输中 0%"))
         self.cur_rel = op.get("p", "")
         self.cur_done = 0
         self.cur_total = int(op.get("s", 0))
-        self.file_label.configure(text=short_path(self.cur_rel, 60))
+        panel.file_label.configure(text=short_path(self.cur_rel, 60))
         try:
-            self.tree.see(iid)
+            panel.tree.see(iid)
         except tk.TclError:
             pass
 
-    def _apply_op_progress(self, payload: dict) -> None:
+    def _apply_op_progress(self, payload: dict, panel: PlanPanel) -> None:
         rel = payload.get("p", "")
         if rel != self.cur_rel:
             return
@@ -946,13 +1423,13 @@ class HostApp:
         pct = int(done * 100 / total) if total else 0
         iid = self.plan_iids.get(rel)
         if iid is not None:
-            values = list(self.tree.item(iid, "values"))
+            values = list(panel.tree.item(iid, "values"))
             if len(values) == 4:
                 values[3] = f"传输中 {pct}%"
-                self.tree.item(iid, values=values)
-        self._paint_progress()
+                panel.tree.item(iid, values=values)
+        self._paint_progress(panel)
 
-    def _apply_op_done(self, payload: dict) -> None:
+    def _apply_op_done(self, payload: dict, panel: PlanPanel) -> None:
         rel = payload.get("p", "")
         iid = self.plan_iids.get(rel)
         kind = payload.get("op", "")
@@ -964,38 +1441,40 @@ class HostApp:
         elif kind == "skip":
             self.counts["skip"] += 1
         if iid is not None:
-            values = list(self.tree.item(iid, "values"))
+            values = list(panel.tree.item(iid, "values"))
             if len(values) == 4:
                 if kind in ("push", "pull"):
                     values[3] = f"完成 · {ms:.0f} ms"
                 elif kind in ("del_remote", "del_local"):
                     values[3] = "已删除"
                 elif kind == "mkdir_remote":
-                    values[3] = "已创建（手机）"
+                    values[3] = "已创建（对方）" if not self._usb_running else "已创建（U盘）"
                 elif kind == "mkdir_local":
-                    values[3] = "已创建（电脑）"
+                    values[3] = "已创建（本机）"
                 elif kind == "skip":
                     values[3] = payload.get("why") or "跳过"
-                self.tree.item(iid, values=values, tags=("done",))
+                panel.tree.item(iid, values=values, tags=("done",))
         if kind in ("push", "pull"):
             self.done_bytes += int(payload.get("bytes", 0) or 0)
             self.cur_done = self.cur_total
-        self._paint_progress()
-        self._paint_stats()
+        self._append_log(f"+ {kind}  {rel}")
+        self._paint_progress(panel)
+        self._paint_stats(panel)
 
-    def _apply_op_fail(self, payload: dict) -> None:
+    def _apply_op_fail(self, payload: dict, panel: PlanPanel) -> None:
         self.counts["fail"] += 1
         rel = payload.get("p", "")
         iid = self.plan_iids.get(rel)
         if iid is not None:
-            values = list(self.tree.item(iid, "values"))
+            values = list(panel.tree.item(iid, "values"))
             if len(values) == 4:
                 values[3] = "失败：" + str(payload.get("error", ""))[:60]
-                self.tree.item(iid, values=values, tags=("fail",))
+                panel.tree.item(iid, values=values, tags=("fail",))
         self.set_footer(f"{rel} 失败：{payload.get('error', '')}")
-        self._paint_stats()
+        self._append_log(f"× {rel}  {payload.get('error', '')}")
+        self._paint_stats(panel)
 
-    def _apply_finish(self, payload: dict) -> None:
+    def _apply_finish(self, payload: dict, panel: PlanPanel) -> None:
         stats = payload.get("stats", {})
         self._finish_stats = stats
         self._reset_buttons()
@@ -1004,40 +1483,34 @@ class HostApp:
         self.cur_total = 0
         self.cur_done = 0
         ratio = (self.done_bytes / self.total_bytes) if self.total_bytes else 1.0
-        self.progress.set_value(max(0.0, min(1.0, ratio)))
+        panel.progress.set_value(max(0.0, min(1.0, ratio)))
         self.counts["up"] = int(stats.get("up_files", 0))
         self.counts["down"] = int(stats.get("down_files", 0))
         self.counts["skip"] = int(stats.get("skip", 0))
         self.counts["fail"] = int(stats.get("fail", 0))
-        self._paint_stats()
-        self._paint_progress()
+        self._paint_stats(panel)
+        self._paint_progress(panel)
 
-        up = self.counts["up"]
-        down = self.counts["down"]
-        fail = self.counts["fail"]
+        up, down, fail = self.counts["up"], self.counts["down"], self.counts["fail"]
         speed = float(stats.get("speed", 0))
         if payload.get("dry"):
-            self.file_label.configure(text="预览完成，没有改动任何文件")
-            self.plan_badge.configure(text="预览", fg=WARN, bg=mix_bg(WARN, 0.14, PANEL))
-            self.set_footer("预览完成：确认方向没问题再点「立即同步」")
+            panel.file_label.configure(text="预览完成，没有改动任何文件")
+            panel.badge.set(text="预览", color=P.WARN)
+            self.set_footer("预览完成：确认方向没问题再点开始同步")
         else:
-            text = f"完成 · 上行 {up} · 下行 {down}"
-            if fail:
-                text += f" · 失败 {fail}"
-            self.file_label.configure(text=text)
-            self.plan_badge.configure(
-                text="同步完成" if not fail else "部分失败",
-                fg=OK if not fail else ERR,
-                bg=mix_bg(OK if not fail else ERR, 0.14, PANEL))
-            self.set_footer(
-                f"{text} · 用时 {elapsed:.1f}s · 平均 {speed:.1f} MB/s")
+            text = f"完成 · 上行 {up} · 下行 {down}" + (f" · 失败 {fail}" if fail else "")
+            panel.file_label.configure(text=text)
+            panel.badge.set(text="同步完成" if not fail else "部分失败",
+                            color=P.OK if not fail else P.ERR)
+            self.set_footer(f"{text} · 用时 {elapsed:.1f}s · 平均 {speed:.1f} MB/s")
+        self._append_log(f"= 完成：上行 {up} / 下行 {down} / 失败 {fail} · {elapsed:.1f}s")
         self.state.set_status("done" if not fail else "error")
 
-    def _paint_progress(self) -> None:
+    def _paint_progress(self, panel: PlanPanel) -> None:
         done = self.done_bytes + (self.cur_done if self.cur_total else 0)
         total = self.total_bytes
         ratio = (done / total) if total else (0.0 if self.running else 1.0)
-        self.progress.set_value(max(0.0, min(1.0, ratio)))
+        panel.progress.set_value(max(0.0, min(1.0, ratio)))
         spent = max(0.001, time.perf_counter() - self._started_at) if self.running else 0.0
         speed = (done / 1024 / 1024) / spent if spent else 0.0
         bits = []
@@ -1045,27 +1518,54 @@ class HostApp:
             bits.append(f"{human_size(done)} / {human_size(total)}")
         if self.running and speed > 0.05:
             bits.append(f"{speed:.1f} MB/s")
-        self.bytes_label.configure(text=" · ".join(bits))
+        panel.bytes_label.configure(text=" · ".join(bits))
 
-    def _paint_stats(self) -> None:
+    def _paint_stats(self, panel: PlanPanel) -> None:
         spent = time.perf_counter() - self._started_at if self._started_at else 0.0
-        self.stat_labels["up"].configure(text=str(self.counts["up"]))
-        self.stat_labels["down"].configure(text=str(self.counts["down"]))
-        self.stat_labels["skip"].configure(text=str(self.counts["skip"]))
-        self.stat_labels["spend"].configure(text=f"{spent:.0f}s" if spent else "—")
+        panel.stat_labels["up"].configure(text=str(self.counts["up"]))
+        panel.stat_labels["down"].configure(text=str(self.counts["down"]))
+        panel.stat_labels["skip"].configure(text=str(self.counts["skip"]))
+        panel.stat_labels["spend"].configure(text=f"{spent:.0f}s" if spent else "—")
+
+    # ------------------------------------------------------------ 日志与状态栏
+    def _append_log(self, text: str) -> None:
+        line = time.strftime("%H:%M:%S") + "  " + text
+        self._logs.append(line)
+        if len(self._logs) > 600:
+            self._logs.pop(0)
+        if hasattr(self, "log_text"):
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", line + "\n")
+            self.log_text.configure(state="disabled")
+            self.log_text.see("end")
+
+    def clear_log(self) -> None:
+        self._logs.clear()
+        if hasattr(self, "log_text"):
+            self.log_text.configure(state="normal")
+            self.log_text.delete("1.0", "end")
+            self.log_text.configure(state="disabled")
+
+    def set_footer(self, text: str) -> None:
+        try:
+            self.footer_label.configure(text=text)
+            if text and (not self._logs or not self._logs[-1].endswith(text)):
+                self._append_log(text)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ 轮询
     def _poll(self) -> None:
-        try:
-            while True:
-                kind, payload = self.state.events.get_nowait()
-                self._handle_event(kind, payload)
-        except queue.Empty:
-            pass
-
-        self._refresh_peers()
-        if self.running:
-            self._paint_progress()
+        if not self._rebuilding:
+            try:
+                while True:
+                    kind, payload = self.state.events.get_nowait()
+                    self._handle_event(kind, payload)
+            except queue.Empty:
+                pass
+            self._refresh_peers()
+            if self.running and self.run_panel is not None:
+                self._paint_progress(self.run_panel)
         self.root.after(150, self._poll)
 
     def run(self) -> None:
