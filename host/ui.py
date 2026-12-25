@@ -73,8 +73,8 @@ _WIDGET_ATTRS = (
     "btn_usb_sync", "btn_usb_preview", "btn_theme", "btn_theme2", "addr_info",
     "plan_sync", "plan_usb", "log_text", "cb_delete", "cb_hidden", "cb_wifi",
     "cb_delete2", "cb_hidden2", "cb_wifi2", "cb_p2p", "cb_usb_mirror",
-    "cb_usb_hidden", "usb_dir_label", "usb_local_label", "usb_name_var",
-    "usb_name_entry", "usb_target_label", "conn_pills",
+    "cb_usb_hidden", "usb_dir_label", "usb_local_label",
+    "usb_target_label", "conn_pills",
     "tab_buttons", "pages", "_tiles", "_usb_tiles", "side_status", "side_addr",
 )
 
@@ -689,24 +689,13 @@ class HostApp:
     # ------------------------------------------------------------ U盘页
     def _build_usb_tab(self, page: tk.Frame) -> None:
         outer = page
-        outer.grid_rowconfigure(0, weight=1)
-        outer.grid_columnconfigure(0, weight=1)
-        outer.grid_columnconfigure(1, weight=1)
-        setup_wrap = tk.Frame(outer, bg=P.BG)
-        setup_wrap.grid(row=0, column=0, columnspan=2, sticky="nsew")
-        setup = _scrollable(setup_wrap)
-        setup.grid_columnconfigure(0, weight=1)
-        setup.grid_columnconfigure(1, weight=1)
-        page = setup
+        page = _scrollable(outer)
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_columnconfigure(1, weight=1)
 
-        top = Card(page, radius=12, pad=12)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        top.section("U盘摆渡模式 · 不联网也能同步", font=(self.font, fs(12), "bold"))
-        tk.Label(
-            top.body,
-            text="把 exe 放进高速U盘：源电脑「收进U盘」→ 目标电脑「取回本机」，U盘内自动建同名文件夹，增量比对、保留修改时间。",
-            bg=P.CARD, fg=P.SUB, font=(self.font, fs(9)), justify="left", wraplength=960,
-            anchor="w").pack(anchor="w")
+        tk.Label(page, text="U盘摆渡：源电脑「收进U盘」→ 目标电脑「取回本机」，不联网；U盘内自动建同名文件夹",
+                 bg=P.BG, fg=P.SUB, font=(self.font, fs(9)), anchor="w").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         # 左：U盘目录 + 本机目录
         left = tk.Frame(page, bg=P.BG)
@@ -733,25 +722,10 @@ class HostApp:
                                       font=(self.font, fs(10)), wraplength=380, justify="left",
                                       anchor="w")
         self.usb_dir_label.pack(anchor="w", pady=(2, 3))
-
-        nrow = tk.Frame(ucard.body, bg=P.CARD)
-        nrow.pack(fill="x", pady=(4, 2))
-        tk.Label(nrow, text="U盘内同名文件夹", bg=P.CARD, fg=P.SUB,
-                 font=(self.font, fs(9))).pack(side="left", padx=(0, 8))
-        self.usb_name_var = tk.StringVar(value=self.usb_name)
-        self.usb_name_entry = tk.Entry(
-            nrow, textvariable=self.usb_name_var, width=16, bg=P.CARD2, fg=P.TEXT,
-            relief="flat", highlightbackground=P.STROKE, highlightthickness=1,
-            font=(self.font, fs(9)))
-        self.usb_name_entry.pack(side="left")
-        self.usb_name_entry.bind("<Return>", lambda e: self.set_usb_name(self.usb_name_var.get()))
-        self.usb_name_entry.bind("<FocusOut>", lambda e: self.set_usb_name(self.usb_name_var.get()))
         self.usb_target_label = tk.Label(ucard.body, text="", bg=P.CARD, fg=P.ACCENT,
                                          font=(self.font, fs(8)), anchor="w",
                                          wraplength=380, justify="left")
-        self.usb_target_label.pack(anchor="w", pady=(3, 0))
-        tk.Label(ucard.body, text="U盘设置保存在 exe 旁边，换电脑自动沿用",
-                 bg=P.CARD, fg=P.MUTED, font=(self.font, fs(8)), anchor="w").pack(anchor="w", pady=(0, 10))
+        self.usb_target_label.pack(anchor="w", pady=(0, 10))
         ubrow = tk.Frame(ucard.body, bg=P.CARD)
         ubrow.pack(fill="x")
         GradientButton(ubrow, "选择U盘目录", command=self.pick_usb_dir, width=122, height=32,
@@ -769,9 +743,7 @@ class HostApp:
         self.usb_local_label = tk.Label(lcard.body, text="", bg=P.CARD, fg=P.TEXT,
                                         font=(self.font, fs(10)), wraplength=380, justify="left",
                                         anchor="w")
-        self.usb_local_label.pack(anchor="w", pady=(0, 3))
-        tk.Label(lcard.body, text="也就是要收进U盘 / 从U盘还原的目录",
-                 bg=P.CARD, fg=P.MUTED, font=(self.font, fs(8)), anchor="w").pack(anchor="w", pady=(0, 10))
+        self.usb_local_label.pack(anchor="w", pady=(0, 10))
         lbrow = tk.Frame(lcard.body, bg=P.CARD)
         lbrow.pack(fill="x")
         GradientButton(lbrow, "选择文件夹", command=self.pick_folder, width=122, height=32,
@@ -820,9 +792,9 @@ class HostApp:
         self.btn_usb_sync.pack(side="left", fill="x", expand=True, padx=(10, 0))
         self._refresh_usb_labels()
 
-        self.plan_usb = PlanPanel(outer, self.font, self.stop_sync,
+        self.plan_usb = PlanPanel(page, self.font, self.stop_sync,
                                   tree_height=min(self._tree_h, 120))
-        self.plan_usb.card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.plan_usb.card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
     # ------------------------------------------------------------ 设置页 / 日志页
     def _build_settings_tab(self, page: tk.Frame) -> None:
@@ -958,26 +930,12 @@ class HostApp:
         self.usb_dir_label.configure(text=short_path(self.usb_dir, 52) if self.usb_dir
                                      else "还没选U盘目录")
         self.usb_local_label.configure(text=short_path(str(self.state.get_root()), 52))
-        if hasattr(self, "usb_name_var"):
-            self.usb_name_var.set(self.usb_name)
         if self.usb_dir:
             target = usb_target_dir(self.usb_dir, self.state.get_root(), self.usb_name)
             self.usb_target_label.configure(text=f"实际同步到：{target}")
         else:
             self.usb_target_label.configure(text="")
         self._paint_usb_mode()
-
-    def set_usb_name(self, value: str) -> None:
-        clean = Path(str(value or "").replace("\\", "/")).name
-        if clean in (".", ".."):
-            clean = ""
-        if clean == self.usb_name:
-            return
-        self.usb_name = clean
-        self._refresh_usb_labels()
-        update_config(usb_name=clean)
-        if clean:
-            self.set_footer(f"U盘内文件夹名：{clean}")
 
     def _paint_usb_mode(self) -> None:
         for key, tile in self._usb_tiles.items():
