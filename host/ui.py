@@ -63,7 +63,7 @@ MODE_COLORS = {
     MODE_TWO: (P.VIOLET, P.PINK),
 }
 
-MAX_ROWS = 4000
+MAX_ROWS = 300
 TABS = ("sync", "usb", "settings", "log")
 
 _WIDGET_ATTRS = (
@@ -119,6 +119,7 @@ def _scrollable(parent, height: int = 0) -> tk.Frame:
 
     canvas.bind("<Configure>", _fit)
     inner.bind("<Configure>", _fit)
+    inner._canvas = canvas  # type: ignore[attr-defined]
     return inner
 
 
@@ -137,8 +138,49 @@ class PlanPanel:
         self.badge = Pill(head, "待同步", color=P.MINT, font_family=font, size=fs(8))
         self.badge.pack(side="left", padx=(10, 0))
 
+        # 进度区放在列表上面：小屏时即使列表被压矮，进度条和统计也始终可见
+        line = tk.Frame(body, bg=P.CARD)
+        line.pack(fill="x", pady=(8, 4))
+        line.grid_columnconfigure(0, weight=1)
+        self.file_label = tk.Label(line, text="尚未开始", bg=P.CARD, fg=P.SUB,
+                                   font=(font, fs(9)), anchor="w")
+        self.file_label.grid(row=0, column=0, sticky="w")
+        self.bytes_label = tk.Label(line, text="", bg=P.CARD, fg=P.SUB,
+                                    font=(font, fs(9)), anchor="e")
+        self.bytes_label.grid(row=0, column=1, sticky="e", padx=(10, 8))
+        self.pct_label = tk.Label(line, text="0%", bg=P.CARD, fg=P.ACCENT,
+                                  font=(font, fs(9), "bold"), width=4, anchor="e")
+        self.pct_label.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        self.btn_stop = GhostButton(line, "停止", command=on_stop, width=58, height=26,
+                                    bg=P.CARD, fg=P.ERR, font=(font, fs(8)), color=P.ERR,
+                                    radius=8)
+        self.btn_stop.grid(row=0, column=3, sticky="e")
+        self.btn_stop.grid_remove()
+
+        self.progress = ProgressBar(body, height=12, bg=P.CARD, colors=MODE_COLORS[MODE_PUSH])
+        self.progress.pack(fill="x", pady=(0, 2))
+
+        stats = tk.Frame(body, bg=P.CARD)
+        stats.pack(fill="x", pady=(8, 0))
+        for i in range(4):
+            stats.grid_columnconfigure(i, weight=1)
+        self.stat_labels: dict[str, tk.Label] = {}
+        for i, (key, label, color) in enumerate((
+            ("up", "上行", P.ACCENT), ("down", "下行", P.BLUE),
+            ("skip", "跳过", P.WARN), ("spend", "耗时", P.SUB),
+        )):
+            cell = tk.Frame(stats, bg=P.CARD2, highlightbackground=P.STROKE,
+                            highlightthickness=1)
+            cell.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
+            value = tk.Label(cell, text="—", bg=P.CARD2, fg=color,
+                             font=(font, fs(11), "bold"), anchor="w")
+            value.pack(fill="x", padx=8, pady=(4, 0))
+            tk.Label(cell, text=label, bg=P.CARD2, fg=P.MUTED,
+                     font=(font, fs(8)), anchor="w").pack(fill="x", padx=8, pady=(0, 4))
+            self.stat_labels[key] = value
+
         tree_holder = tk.Frame(body, bg=P.CARD, height=tree_height)
-        tree_holder.pack(fill="x", pady=(10, 8))
+        tree_holder.pack(fill="x", pady=(8, 0))
         tree_holder.pack_propagate(False)
         tree_holder.grid_rowconfigure(0, weight=1)
         tree_holder.grid_columnconfigure(0, weight=1)
@@ -149,11 +191,11 @@ class PlanPanel:
         except tk.TclError:
             pass
         style.configure("Sync.Treeview", background=P.CARD, fieldbackground=P.CARD,
-                        foreground=P.TEXT, borderwidth=0, rowheight=29,
+                        foreground=P.TEXT, borderwidth=0, rowheight=27,
                         font=(font, fs(9)))
         style.configure("Sync.Treeview.Heading", background=P.CARD2, foreground=P.SUB,
                         borderwidth=0, relief="flat", font=(font, fs(8), "bold"),
-                        padding=(3, 7))
+                        padding=(3, 5))
         style.map("Sync.Treeview.Heading", background=[("active", P.CARD2)],
                   foreground=[("active", P.TEXT)])
         style.map("Sync.Treeview", background=[("selected", mix_bg(P.ACCENT, 0.14, P.CARD))],
@@ -161,7 +203,7 @@ class PlanPanel:
 
         self.tree = ttk.Treeview(tree_holder, columns=("dir", "file", "size", "state"),
                                  show="headings", style="Sync.Treeview", selectmode="browse",
-                                 height=max(5, tree_height // 29))
+                                 height=max(3, tree_height // 27))
         for col, text, width, anchor, stretch in (
             ("dir", "方向", 66, "w", False),
             ("file", "文件", 140, "w", True),
@@ -183,46 +225,6 @@ class PlanPanel:
         self.empty_hint = tk.Label(tree_holder, text="选择方向和文件夹后，点「立即同步」",
                                    bg=P.CARD, fg=P.MUTED, font=(font, fs(9)))
         self.empty_hint.place(relx=0.5, rely=0.5, anchor="center")
-
-        line = tk.Frame(body, bg=P.CARD)
-        line.pack(fill="x", pady=(2, 6))
-        line.grid_columnconfigure(0, weight=1)
-        self.file_label = tk.Label(line, text="尚未开始", bg=P.CARD, fg=P.SUB,
-                                   font=(font, fs(9)), anchor="w")
-        self.file_label.grid(row=0, column=0, sticky="w")
-        self.bytes_label = tk.Label(line, text="", bg=P.CARD, fg=P.SUB,
-                                    font=(font, fs(9)), anchor="e")
-        self.bytes_label.grid(row=0, column=1, sticky="e", padx=(10, 8))
-        self.pct_label = tk.Label(line, text="0%", bg=P.CARD, fg=P.ACCENT,
-                                  font=(font, fs(9), "bold"), width=4, anchor="e")
-        self.pct_label.grid(row=0, column=2, sticky="e", padx=(0, 8))
-        self.btn_stop = GhostButton(line, "停止", command=on_stop, width=58, height=26,
-                                    bg=P.CARD, fg=P.ERR, font=(font, fs(8)), color=P.ERR,
-                                    radius=8)
-        self.btn_stop.grid(row=0, column=3, sticky="e")
-        self.btn_stop.grid_remove()
-
-        self.progress = ProgressBar(body, height=12, bg=P.CARD, colors=MODE_COLORS[MODE_PUSH])
-        self.progress.pack(fill="x", pady=(0, 2))
-
-        stats = tk.Frame(body, bg=P.CARD)
-        stats.pack(fill="x", pady=(10, 0))
-        for i in range(4):
-            stats.grid_columnconfigure(i, weight=1)
-        self.stat_labels: dict[str, tk.Label] = {}
-        for i, (key, label, color) in enumerate((
-            ("up", "上行", P.ACCENT), ("down", "下行", P.BLUE),
-            ("skip", "跳过", P.WARN), ("spend", "耗时", P.SUB),
-        )):
-            cell = tk.Frame(stats, bg=P.CARD2, highlightbackground=P.STROKE,
-                            highlightthickness=1)
-            cell.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 8, 0))
-            value = tk.Label(cell, text="—", bg=P.CARD2, fg=color,
-                             font=(font, fs(12), "bold"), anchor="w")
-            value.pack(fill="x", padx=10, pady=(7, 0))
-            tk.Label(cell, text=label, bg=P.CARD2, fg=P.MUTED,
-                     font=(font, fs(8)), anchor="w").pack(fill="x", padx=10, pady=(0, 7))
-            self.stat_labels[key] = value
 
     def _configure_tags(self) -> None:
         self.tree.tag_configure("push", foreground=P.ACCENT)
@@ -299,11 +301,11 @@ class HostApp:
         self.root.title(f"{APP_NAME} · 简同步")
         self.root.configure(bg=P.BG)
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        win_w = min(1280, max(1000, sw - 60))
-        win_h = min(860, max(620, sh - 90))
-        self.root.geometry(f"{win_w}x{win_h}")
-        self.root.minsize(980, 600)
-        self._tree_h = 220 if sh >= 820 else 170
+        win_w = min(1280, max(900, sw - 40))
+        win_h = min(860, max(480, sh - 96))
+        self.root.geometry(f"{win_w}x{win_h}+{max(0, (sw - win_w) // 2)}+{max(0, (sh - win_h) // 2 - 12)}")
+        self.root.minsize(min(900, win_w), min(520, win_h))
+        self._tree_h = 200 if win_h >= 780 else (140 if win_h >= 640 else 100)
 
         icon = bundled_icon()
         if icon is not None:
@@ -452,6 +454,9 @@ class HostApp:
     def _build_sidebar(self, parent) -> None:
         sidebar = Card(parent, radius=14, pad=14, shadow=True)
         sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.configure(width=188)
+        sidebar.grid_propagate(False)
+        sidebar.pack_propagate(False)
         body = sidebar.body
         body.configure(width=150)
         body.grid_propagate(False)
@@ -528,12 +533,23 @@ class HostApp:
         for name, page in self.pages.items():
             if name == key:
                 page.tkraise()
-            else:
-                pass
+                self._reset_scroll(page)
         for name, btn in self.tab_buttons.items():
             self._paint_tab(name)
         if not self.running:
             self._sync_labels()
+
+    @staticmethod
+    def _reset_scroll(widget) -> None:
+        """切回页面时把滚轮位置归零，避免顶部被卷上去看不到。"""
+        canvas = getattr(widget, "_canvas", None)
+        if canvas is not None:
+            try:
+                canvas.yview_moveto(0)
+            except Exception:
+                pass
+        for child in widget.winfo_children():
+            HostApp._reset_scroll(child)
 
     # ------------------------------------------------------------ 同步页
     def _build_sync_tab(self, page: tk.Frame) -> None:
@@ -637,10 +653,10 @@ class HostApp:
                                        font=(self.font, fs(13), "bold"), radius=11)
         self.btn_sync.pack(side="left", fill="x", expand=True, padx=(10, 0))
 
-        # 右列
-        right = tk.Frame(page, bg=P.BG)
-        right.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
-        right.grid_rowconfigure(1, weight=1)
+        # 右列（小屏可滚轮，进度条在计划卡片顶部始终可见）
+        right_wrap = tk.Frame(page, bg=P.BG)
+        right_wrap.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
+        right = _scrollable(right_wrap)
         right.grid_columnconfigure(0, weight=1)
 
         peers_card = Card(right, radius=12, pad=14)
@@ -669,10 +685,16 @@ class HostApp:
 
     # ------------------------------------------------------------ U盘页
     def _build_usb_tab(self, page: tk.Frame) -> None:
-        host = _scrollable(page)
-        host.grid_columnconfigure(0, weight=1)
-        host.grid_columnconfigure(1, weight=1)
-        page = host
+        outer = page
+        outer.grid_rowconfigure(0, weight=1)
+        outer.grid_columnconfigure(0, weight=1)
+        outer.grid_columnconfigure(1, weight=1)
+        setup_wrap = tk.Frame(outer, bg=P.BG)
+        setup_wrap.grid(row=0, column=0, columnspan=2, sticky="nsew")
+        setup = _scrollable(setup_wrap)
+        setup.grid_columnconfigure(0, weight=1)
+        setup.grid_columnconfigure(1, weight=1)
+        page = setup
 
         top = Card(page, radius=12, pad=12)
         top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
@@ -795,9 +817,9 @@ class HostApp:
         self.btn_usb_sync.pack(side="left", fill="x", expand=True, padx=(10, 0))
         self._refresh_usb_labels()
 
-        self.plan_usb = PlanPanel(page, self.font, self.stop_sync,
-                                  tree_height=min(self._tree_h, 160))
-        self.plan_usb.card.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.plan_usb = PlanPanel(outer, self.font, self.stop_sync,
+                                  tree_height=min(self._tree_h, 120))
+        self.plan_usb.card.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
     # ------------------------------------------------------------ 设置页 / 日志页
     def _build_settings_tab(self, page: tk.Frame) -> None:
@@ -1449,17 +1471,22 @@ class HostApp:
         self.done_bytes = 0
         self.total_bytes = sum(op.get("s", 0) for op in ops if op["op"] in ("push", "pull"))
         moved = [op for op in ops if op["op"] in ("push", "pull")]
-        visible = [op for op in ops if op["op"] != "same"]
+        dirs = [op for op in ops if op["op"] in ("mkdir_remote", "mkdir_local")]
+        visible = [op for op in ops if op["op"] not in ("same", "mkdir_remote", "mkdir_local")]
         p2p = self.state.p2p_mode
         for index, op in enumerate(visible[:MAX_ROWS]):
             iid = self._on_op_row(op, index, panel, p2p)
             self.plan_iids[op["p"]] = iid
-        todo = len([o for o in ops if o["op"] not in ("same", "skip")])
+        todo = len(moved) + len([o for o in ops if o["op"] in ("del_remote", "del_local")])
         panel.badge.set(text=(f"{todo} 项 · {human_size(self.total_bytes)}" if todo else "无需同步"),
                         color=P.MINT if todo else P.OK)
-        panel.file_label.configure(
-            text=f"计划：{len(moved)} 个文件 · {human_size(self.total_bytes)} · "
-                 f"跳过 {len(ops) - len(moved)}")
+        bits = [f"计划：{len(moved)} 个文件", human_size(self.total_bytes)]
+        if dirs:
+            bits.append(f"目录 {len(dirs)}")
+        bits.append(f"跳过 {len(ops) - len(moved)}")
+        if len(visible) > MAX_ROWS:
+            bits.append(f"列表仅显示前 {MAX_ROWS} 项")
+        panel.file_label.configure(text=" · ".join(bits))
         if self.dry_run:
             self.set_footer("这是预览，没有动任何文件；确认后点「立即同步」")
         if visible:
@@ -1467,25 +1494,26 @@ class HostApp:
             panel.tree.see("0")
         else:
             panel.empty_hint.configure(text="两边完全一致，没有需要同步的文件")
-            panel.empty_hint.place(relx=0.5, rely=0.52, anchor="center")
+            panel.empty_hint.place(relx=0.5, rely=0.5, anchor="center")
 
     @property
     def _usb_running(self) -> bool:
         return self.running and self.run_panel is self.plan_usb
 
     def _apply_op_start(self, op: dict, panel: PlanPanel) -> None:
-        iid = self.plan_iids.get(op.get("p", ""))
-        if iid is None:
-            return
         kind = op["op"]
-        labels = self._op_labels(self.state.p2p_mode, self._usb_running)
-        label = labels.get(kind, (kind, "same"))[0]
-        size = human_size(op.get("s", 0)) if kind in ("push", "pull") else ""
-        panel.tree.item(iid, values=(label, op.get("p", ""), size, "传输中 0%"))
         self.cur_rel = op.get("p", "")
         self.cur_done = 0
         self.cur_total = int(op.get("s", 0))
-        panel.file_label.configure(text=short_path(self.cur_rel, 60))
+        if kind in ("push", "pull"):
+            panel.file_label.configure(text=short_path(self.cur_rel, 60))
+        iid = self.plan_iids.get(self.cur_rel)
+        if iid is None:
+            return
+        labels = self._op_labels(self.state.p2p_mode, self._usb_running)
+        label = labels.get(kind, (kind, "same"))[0]
+        size = human_size(op.get("s", 0)) if kind in ("push", "pull") else ""
+        panel.tree.item(iid, values=(label, self.cur_rel, size, "传输中 0%"))
         try:
             panel.tree.see(iid)
         except tk.TclError:
@@ -1577,11 +1605,20 @@ class HostApp:
             panel.badge.set(text="预览", color=P.WARN)
             self.set_footer("预览完成：确认方向没问题再点开始同步")
         else:
-            text = f"完成 · 上行 {up} · 下行 {down}" + (f" · 失败 {fail}" if fail else "")
+            text = f"完成 · 上行 {up} · 下行 {down}" + (
+                f" · 失败 {fail}（详情见运行日志）" if fail else "")
             panel.file_label.configure(text=text)
             panel.badge.set(text="同步完成" if not fail else "部分失败",
                             color=P.OK if not fail else P.ERR)
             self.set_footer(f"{text} · 用时 {elapsed:.1f}s · 平均 {speed:.1f} MB/s")
+            if fail:
+                try:
+                    for iid in panel.tree.get_children():
+                        if "fail" in panel.tree.item(iid, "tags"):
+                            panel.tree.see(iid)
+                            break
+                except tk.TclError:
+                    pass
         self._append_log(f"= 完成：上行 {up} / 下行 {down} / 失败 {fail} · {elapsed:.1f}s")
         self.state.set_status("done" if not fail else "error")
 

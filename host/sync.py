@@ -68,6 +68,22 @@ def abs_path(root: Path, rel: str) -> Path:
 
 
 # ----------------------------------------------------------------- 扫描
+def _win_long(path: Path) -> str:
+    """Windows 下给长路径加 \\\\?\\ 前缀，绕开 MAX_PATH=260 限制。"""
+    text = str(path)
+    if os.name != "nt" or text.startswith("\\\\?\\"):
+        return text
+    try:
+        absolute = os.path.abspath(text)
+    except OSError:
+        return text
+    if len(absolute) < 240:
+        return text
+    if absolute.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + absolute[2:]
+    return "\\\\?\\" + absolute
+
+
 def scan_tree(root: Path, include_hidden: bool = False, limit: int = MAX_SCAN) -> dict:
     """深度优先列出整棵树：[[相对路径, 字节, 毫秒时间戳, 是否文件夹], ...]。"""
     root = Path(root)
@@ -80,7 +96,7 @@ def scan_tree(root: Path, include_hidden: bool = False, limit: int = MAX_SCAN) -
     while stack:
         folder, prefix = stack.pop()
         try:
-            entries = list(os.scandir(folder))
+            entries = list(os.scandir(_win_long(folder)))
         except OSError:
             continue
         for entry in entries:
@@ -376,11 +392,12 @@ class PeerClient:
 
 # ----------------------------------------------------------------- 执行
 def _rm_rf(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path, ignore_errors=True)
+    long_path = _win_long(path)
+    if os.path.isdir(long_path) and not os.path.islink(long_path):
+        shutil.rmtree(long_path, ignore_errors=True)
     else:
         try:
-            path.unlink()
+            os.unlink(long_path)
         except FileNotFoundError:
             pass
 

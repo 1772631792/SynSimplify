@@ -221,7 +221,7 @@ def make_handler(state: HostState, port: int):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.is_dir():
                     remove_quietly(target)
-                tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.syn_part")
+                tmp = target.with_name(f".syn_{uuid.uuid4().hex[:8]}.syn_part")
                 with open(tmp, "wb") as fp:
                     written = write_stream(fp, self.rfile, length)
                 if written != length:
