@@ -106,16 +106,19 @@ def _scrollable(parent, height: int = 0) -> tk.Frame:
     def _wheel(event) -> None:
         canvas.yview_scroll(-1 if getattr(event, "delta", 0) > 0 else 1, "units")
 
+    def _bind_tree(widget) -> None:
+        if isinstance(widget, ttk.Treeview):
+            return
+        widget.bind("<MouseWheel>", _wheel)
+        for child in widget.winfo_children():
+            _bind_tree(child)
+
     def _fit(_event=None) -> None:
         canvas.configure(scrollregion=canvas.bbox("all"))
         canvas.itemconfigure(win, width=canvas.winfo_width())
         canvas.bind("<MouseWheel>", _wheel)
         for child in inner.winfo_children():
-            if isinstance(child, ttk.Treeview):
-                continue
-            for w in (child, *child.winfo_children()):
-                if not isinstance(w, ttk.Treeview):
-                    w.bind("<MouseWheel>", _wheel)
+            _bind_tree(child)
 
     canvas.bind("<Configure>", _fit)
     inner.bind("<Configure>", _fit)
